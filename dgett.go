@@ -77,25 +77,31 @@ type Request struct {
 	Repo   string `json:"repo"`
 	App    string `json:"app"`
 	Path   string `json:"path,omitempty"`
+	Domain string `json:"domain,omitempty"`
+	Env    string `json:"env,omitempty"`
 }
 
 type Response struct {
-	OK      bool     `json:"ok"`
-	Error   string   `json:"error,omitempty"`
-	Hint    string   `json:"hint,omitempty"`
-	Deploys []Deploy `json:"deploys,omitempty"`
+	OK       bool     `json:"ok"`
+	Error    string   `json:"error,omitempty"`
+	Hint     string   `json:"hint,omitempty"`
+	Deploys  []Deploy `json:"deploys,omitempty"`
 	URLs     []string `json:"urls,omitempty"`
 	Template string   `json:"template,omitempty"`
+	Env      string   `json:"env,omitempty"`
+	EnvApp   string   `json:"env_app,omitempty"`
 }
 
 type Config struct {
-	Name         string   `toml:"name"`
-	Master       string   `toml:"master"`
-	Dependencies []string `toml:"dependencies"`
-	Build        string   `toml:"build"`
-	Run          string   `toml:"run"`
-	Rebuild      string   `toml:"rebuild"`
-	Watch        []string `toml:"watch"`
+	Name         string            `toml:"name"`
+	Master       string            `toml:"master"`
+	Dependencies []string          `toml:"dependencies"`
+	Build        string            `toml:"build"`
+	Run          string            `toml:"run"`
+	Rebuild      string            `toml:"rebuild"`
+	Final        string            `toml:"final"`
+	Watch        []string          `toml:"watch"`
+	Remotes      map[string]string `toml:"remotes"`
 }
 
 const configHint = "\nexample .dgett:\n" + configTemplate
@@ -350,6 +356,50 @@ func envTemplate(app string) Response {
 	return Response{OK: true, Template: b.String()}
 }
 
+func envGet(app string) Response {
+	if label(app) != app || app == "" {
+		return Response{Error: fmt.Sprintf("invalid app name %q", app)}
+	}
+	data, err := os.ReadFile(filepath.Join(envDir, app+".env"))
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return Response{Error: err.Error()}
+	}
+	return Response{OK: true, Env: string(data)}
+}
+
+func envSet(app, env string) Response {
+	if label(app) != app || app == "" {
+		return Response{Error: fmt.Sprintf("invalid app name %q", app)}
+	}
+	_, path, err := appDirs(app)
+	if err != nil {
+		return Response{Error: "app folders: " + err.Error()}
+	}
+	f, err := os.CreateTemp(envDir, "."+app+".env.*")
+	if err != nil {
+		return Response{Error: err.Error()}
+	}
+	tmp := f.Name()
+	defer os.Remove(tmp)
+	_, err = f.WriteString(env)
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Chown(tmp, 0, int(appCred.Gid))
+	}
+	if err == nil {
+		err = os.Chmod(tmp, 0o640)
+	}
+	if err == nil {
+		err = os.Rename(tmp, path)
+	}
+	if err != nil {
+		return Response{Error: "write " + path + ": " + err.Error()}
+	}
+	return Response{OK: true}
+}
+
 func missingEnvError(r dgettenv.Report, app string) Response {
 	const shown = 3
 	var red []string
@@ -370,13 +420,15 @@ func missingEnvError(r dgettenv.Report, app string) Response {
 	}
 	if fi, err := os.Stat(r.EnvFile); err == nil && fi.Size() == 0 && strings.HasPrefix(r.EnvFile, envDir+"/") {
 		return Response{
-			Error: "\033[94m" + r.EnvFile + "\033[0m was automatically created. It is empty and needs populated:",
-			Hint:  hint,
+			Error:  "\033[94m" + r.EnvFile + "\033[0m was automatically created. It is empty and needs populated:",
+			Hint:   hint,
+			EnvApp: app,
 		}
 	}
 	return Response{
-		Error: fmt.Sprintf("missing \033[1;31m%d\033[0m ", len(r.MissingEnv)) + noun + " " + strings.Join(red, ", ") + " in \033[94m" + r.EnvFile + "\033[0m:",
-		Hint:  hint,
+		Error:  fmt.Sprintf("missing \033[1;31m%d\033[0m ", len(r.MissingEnv)) + noun + " " + strings.Join(red, ", ") + " in \033[94m" + r.EnvFile + "\033[0m:",
+		Hint:   hint,
+		EnvApp: app,
 	}
 }
 
@@ -391,6 +443,7 @@ func remove(commit string) Response {
 		return Response{Error: err.Error()}
 	}
 	stop(commit)
+	forgetWatch(commit)
 	return Response{OK: true}
 }
 
@@ -535,6 +588,15 @@ func handle(conn net.Conn) {
 	case "env":
 		enc.Encode(envTemplate(req.App))
 
+	case "envget":
+		enc.Encode(envGet(req.App))
+
+	case "envset":
+		opMu.Lock()
+		resp := envSet(req.App, req.Env)
+		opMu.Unlock()
+		enc.Encode(resp)
+
 	case "ls":
 		enc.Encode(list())
 
@@ -544,6 +606,13 @@ func handle(conn net.Conn) {
 }
 
 func git(env []string, args ...string) (string, error) {
+	return gitIn("", env, args...)
+}
+
+func gitIn(dir string, env []string, args ...string) (string, error) {
+	if dir != "" {
+		args = append([]string{"-C", dir}, args...)
+	}
 	cmd := exec.Command("git", args...)
 	cmd.Env = append(os.Environ(), env...)
 	cmd.Stderr = os.Stderr
@@ -552,42 +621,110 @@ func git(env []string, args ...string) (string, error) {
 }
 
 func snapshot() (string, bool, error) {
-	gitDir, err := git(nil, "rev-parse", "--absolute-git-dir")
+	top, err := git(nil, "rev-parse", "--show-toplevel")
 	if err != nil {
 		return "", false, err
+	}
+	commit, clean, _, err := snapshotDir(top)
+	return commit, clean, err
+}
+
+// snapshotDir returns a commit holding the working tree of the repository at
+// dir, with every checked-out submodule replaced by its files.
+func snapshotDir(dir string) (commit string, clean bool, expanded bool, err error) {
+	g := func(env []string, args ...string) (string, error) { return gitIn(dir, env, args...) }
+
+	gitDir, err := g(nil, "rev-parse", "--absolute-git-dir")
+	if err != nil {
+		return "", false, false, err
 	}
 	idxPath := filepath.Join(gitDir, "dgett-index")
 	defer os.Remove(idxPath)
 	idx := []string{"GIT_INDEX_FILE=" + idxPath}
 
-	if _, err := git(idx, "read-tree", "HEAD"); err != nil {
-		return "", false, err
+	if _, err := g(idx, "read-tree", "HEAD"); err != nil {
+		return "", false, false, err
 	}
-	if _, err := git(idx, "add", "-A"); err != nil {
-		return "", false, err
+	if _, err := g(idx, "add", "-A", "--no-warn-embedded-repo"); err != nil {
+		return "", false, false, err
 	}
-	tree, err := git(idx, "write-tree")
+	tree, err := g(idx, "write-tree")
 	if err != nil {
-		return "", false, err
+		return "", false, false, err
 	}
-	headTree, err := git(nil, "rev-parse", "HEAD^{tree}")
+	headTree, err := g(nil, "rev-parse", "HEAD^{tree}")
 	if err != nil {
-		return "", false, err
+		return "", false, false, err
 	}
-	if tree == headTree {
-		head, err := git(nil, "rev-parse", "HEAD")
-		return head, true, err
-	}
-	date, err := git(nil, "show", "-s", "--format=%cI", "HEAD")
+	clean = tree == headTree
+
+	entries, err := g(idx, "ls-files", "-s", "-z")
 	if err != nil {
-		return "", false, err
+		return "", false, false, err
+	}
+	for _, e := range strings.Split(entries, "\x00") {
+		meta, path, ok := strings.Cut(e, "\t")
+		if !ok || !strings.HasPrefix(meta, "160000 ") {
+			continue
+		}
+		link := strings.Fields(meta)[1]
+		sub := filepath.Join(dir, path)
+		if _, err := os.Stat(filepath.Join(sub, ".git")); err != nil {
+			fmt.Fprintf(os.Stderr, "submodule %s is not checked out; its files won't be deployed (git submodule update --init %s)\n", path, path)
+			continue
+		}
+		subCommit, subClean, _, err := snapshotDir(sub)
+		if err != nil {
+			return "", false, false, err
+		}
+		recorded, _ := g(nil, "ls-tree", "HEAD", "--", path)
+		if f := strings.Fields(recorded); !subClean || len(f) < 3 || f[2] != link {
+			clean = false
+		}
+		if err := fetchCommit(dir, sub, subCommit); err != nil {
+			return "", false, false, err
+		}
+		if _, err := g(idx, "update-index", "--force-remove", "--", path); err != nil {
+			return "", false, false, err
+		}
+		if _, err := g(idx, "read-tree", "--prefix="+path+"/", subCommit+"^{tree}"); err != nil {
+			return "", false, false, err
+		}
+		expanded = true
+	}
+
+	msg := "dgett snapshot"
+	if expanded {
+		if tree, err = g(idx, "write-tree"); err != nil {
+			return "", false, false, err
+		}
+		msg = "dgett snapshot (submodules expanded)"
+	} else if clean {
+		head, err := g(nil, "rev-parse", "HEAD")
+		return head, true, false, err
+	}
+	date, err := g(nil, "show", "-s", "--format=%cI", "HEAD")
+	if err != nil {
+		return "", false, false, err
 	}
 	env := []string{
 		"GIT_AUTHOR_NAME=dgett", "GIT_AUTHOR_EMAIL=dgett@localhost", "GIT_AUTHOR_DATE=" + date,
 		"GIT_COMMITTER_NAME=dgett", "GIT_COMMITTER_EMAIL=dgett@localhost", "GIT_COMMITTER_DATE=" + date,
 	}
-	dgst, err := git(env, "commit-tree", tree, "-p", "HEAD", "-m", "dgett snapshot")
-	return dgst, false, err
+	commit, err = g(env, "commit-tree", tree, "-p", "HEAD", "-m", msg)
+	return commit, clean, expanded, err
+}
+
+// fetchCommit copies commit and its objects from the repository at src into
+// the one at dst, through a temporary ref so any commit can be fetched.
+func fetchCommit(dst, src, commit string) error {
+	ref := "refs/dgett/tmp/" + commit
+	if _, err := gitIn(src, nil, "update-ref", ref, commit); err != nil {
+		return err
+	}
+	defer gitIn(src, nil, "update-ref", "-d", ref)
+	_, err := gitIn(dst, nil, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", src, ref)
+	return err
 }
 
 func push(commit string) error {
@@ -685,7 +822,7 @@ func checkCommit(commit string) *Response {
 	}
 	check := exec.Command("git", "--git-dir="+repoPath, "cat-file", "-e", commit+"^{commit}")
 	if check.Run() != nil {
-		return &Response{Error: "commit " + commit [:7] + " not in repo, did the push fail?"}
+		return &Response{Error: "commit " + commit[:7] + " not in repo, did the push fail?"}
 	}
 	return nil
 }
@@ -718,6 +855,14 @@ func parseConfig(raw string) (Config, *Response) {
 	}
 	if cfg.Run == "" {
 		return cfg, &Response{Error: ".dgett: run is required", Hint: configHint}
+	}
+	for name, target := range cfg.Remotes {
+		if label(name) != name || name == "ls" || name == "rm" {
+			return cfg, &Response{Error: fmt.Sprintf(".dgett: bad remote name %q", name)}
+		}
+		if target == "" || strings.HasPrefix(target, "-") {
+			return cfg, &Response{Error: fmt.Sprintf(".dgett: bad remote %q, want an ssh host", name)}
+		}
 	}
 	for _, p := range cfg.Watch {
 		if _, err := pathpkg.Match(p, ""); err != nil {
@@ -758,12 +903,15 @@ func request(req Request) Response {
 }
 
 func main() {
+	log.SetFlags(0)
 	switch cmd := parsecommand(); cmd {
 	case "--daemon":
+		extendPath()
 		loadAppUser()
 
 		ln := create_socket()
 		serveProxy()
+		go restoreWatches()
 		for {
 			conn, err := ln.Accept()
 			if err != nil {
@@ -782,21 +930,10 @@ func main() {
 		if !watch_request(conn) {
 			push_snapshot(conn)
 		}
+		printDeploy(conn, "")
 
-		var resp Response
-		if err := json.NewDecoder(conn).Decode(&resp); err != nil {
-			log.Fatal("no reply from daemon: ", err)
-		}
-		if !resp.OK {
-			fmt.Fprintln(os.Stderr, resp.Error)
-			if resp.Hint != "" {
-				fmt.Fprint(os.Stderr, resp.Hint)
-			}
-			os.Exit(1)
-		}
-		for _, u := range resp.URLs {
-			fmt.Println(u)
-		}
+	case "--stdio":
+		stdio()
 
 	case "ls":
 		resp := request(Request{Cmd: "ls"})
@@ -816,6 +953,7 @@ func main() {
 			fmt.Fprintf(w, "%s\t%s\t%d\t%s\t%s\t%s\n", commit, state, d.PID, d.Started.Format("2006-01-02 15:04"), d.EnvFile, strings.Join(d.Hosts, " "))
 		}
 		w.Flush()
+		fmt.Printf("\n\033[2mcaddy: %s  routes: %s/\033[0m\n", caddyfile, caddyDir)
 
 	case "rm":
 		if len(os.Args) < 3 {
@@ -868,12 +1006,63 @@ func main() {
 A .dgett file must be present to deploy. Templates available with "dgett basic.dgett" and "dgett full.dgett"`
 
 		fmt.Println(usageMsg)
+		fmt.Printf("Caddy routes are written to %s/ and loaded by %s\n", caddyDir, caddyfile)
 
 	default:
+		if remote(cmd, os.Args[2:]) {
+			return
+		}
 		if app, ok := strings.CutSuffix(cmd, ".env"); ok {
+			if len(os.Args) > 2 && os.Args[2] == "--set" {
+				env, err := io.ReadAll(os.Stdin)
+				if err != nil {
+					log.Fatal(err)
+				}
+				request(Request{Cmd: "envset", App: app, Env: string(env)})
+				return
+			}
 			fmt.Print(request(Request{Cmd: "env", App: app}).Template)
 			return
 		}
-		fmt.Fprintf(os.Stderr, "unknown command: %s\n", cmd)
+		fmt.Fprintf(os.Stderr, "unknown command: \033[1;31m%s\033[0m\n", cmd)
+		top, err := exec.Command("git", "rev-parse", "--show-toplevel").Output()
+		if err != nil {
+			return
+		}
+		data, err := os.ReadFile(filepath.Join(strings.TrimSpace(string(top)), ".dgett"))
+		if err != nil {
+			return
+		}
+		cfg, resp := parseConfig(string(data))
+		if resp != nil {
+			return
+		}
+		fmt.Fprintf(os.Stderr, "did you mean to deploy to remote \033[1;31m%s\033[0m?\n", cmd)
+		if len(cfg.Remotes) == 0 {
+			fmt.Fprintln(os.Stderr, "\033[94m.dgett\033[0m has no remotes")
+		} else {
+			names := make([]string, 0, len(cfg.Remotes))
+			for name := range cfg.Remotes {
+				names = append(names, "\033[94m"+name+"\033[0m")
+			}
+			sort.Strings(names)
+			fmt.Fprintln(os.Stderr, "\033[94m.dgett\033[0m remotes: "+strings.Join(names, ", "))
+		}
+		keys := make([]string, 0, len(cfg.Remotes))
+		for name := range cfg.Remotes {
+			keys = append(keys, name)
+		}
+		sort.Strings(keys)
+		var entries []string
+		for _, name := range keys {
+			entries = append(entries, name+" = "+strconv.Quote(cfg.Remotes[name]))
+		}
+		entries = append(entries, cmd+` = "user@host"`)
+		line := "remotes = { " + strings.Join(entries, ", ") + " }"
+		if len(line) < 40 {
+			fmt.Fprintf(os.Stderr, "\n\033[38;5;136m%-40s# add to .dgett\033[0m\n", line)
+		} else {
+			fmt.Fprintf(os.Stderr, "\n\033[38;5;136m# add to .dgett\n%s\033[0m\n", line)
+		}
 	}
 }

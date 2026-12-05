@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"sort"
 	"strings"
 	"time"
 
@@ -38,6 +39,44 @@ func parseTools(raw string) map[string]map[string]string {
 		return nil
 	}
 	return f.Tools
+}
+
+// extendPath puts the install dirs of tools that live off the default PATH
+// (like the go.dev tarball in /usr/local/go/bin) in front of it, so dependency
+// checks and builds use them over older distro packages. Only the override
+// and embedded files are trusted for this, never dgett.dev.
+func extendPath() {
+	sources := []map[string]map[string]string{parseTools(embeddedTools)}
+	if raw, err := os.ReadFile(toolsOverride); err == nil {
+		sources = append([]map[string]map[string]string{parseTools(string(raw))}, sources...)
+	}
+	seen := map[string]bool{}
+	var dirs []string
+	for _, s := range sources {
+		names := make([]string, 0, len(s))
+		for name := range s {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			d := s[name]["path"]
+			if d == "" || seen[d] {
+				continue
+			}
+			seen[d] = true
+			if fi, err := os.Stat(d); err == nil && fi.IsDir() {
+				dirs = append(dirs, d)
+			}
+		}
+	}
+	if len(dirs) == 0 {
+		return
+	}
+	path := strings.Join(dirs, string(os.PathListSeparator))
+	if cur := os.Getenv("PATH"); cur != "" {
+		path += string(os.PathListSeparator) + cur
+	}
+	os.Setenv("PATH", path)
 }
 
 func fetchTools() string {

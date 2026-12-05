@@ -5,6 +5,7 @@ apt = "golang-go"
 dnf = "golang"
 pacman = "go"
 url = "https://go.dev/doc/install"
+path = "/usr/local/go/bin"
 
 [tools.git]
 apt = "git"

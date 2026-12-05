@@ -6,7 +6,7 @@ Create the dgett-users group and add your user:
 
 ```bash
 sudo groupadd --system dgett-users
-sudo usermod -aG dgett-users myuser
+sudo usermod -aG dgett-users $USER
 newgrp dgett-users
 ```
 
@@ -19,12 +19,13 @@ sudo chown dgett:dgett /var/lib/dgett/home
 sudo mkdir -p -m 750 /var/lib/dgett/data
 sudo chown root:dgett /var/lib/dgett/data
 sudo usermod -aG dgett caddy
+grep -qxF 'import /etc/caddy/dgett/*.caddy' /etc/caddy/Caddyfile || echo 'import /etc/caddy/dgett/*.caddy' | sudo tee -a /etc/caddy/Caddyfile
 ```
 
 dgett requires a single bare git repo:
 
 ```bash
-sudo git init --bare --shared=group /var/lib/dgett/repo.git
+sudo git -c init.defaultBranch=main init --bare --shared=group /var/lib/dgett/repo.git
 sudo chgrp -R dgett-users /var/lib/dgett/repo.git
 sudo chmod -R g+rwX /var/lib/dgett/repo.git
 sudo git config --system --add safe.directory /var/lib/dgett/repo.git
@@ -33,6 +34,7 @@ sudo git config --system --add safe.directory /var/lib/dgett/repo.git
 ## Install dgett as systemd service
 
 ```bash
+git clone git@github.com:ben256dev/dgett.git && cd dgett
 go build -o dgett .
 sudo install -m 755 dgett /usr/local/bin/dgett
 sudo cp dgett.service /etc/systemd/system/dgett.service
@@ -64,3 +66,8 @@ If Firefox complains that your site is risky, you may need to add Caddy's root c
 sudo cp /var/lib/caddy/.local/share/caddy/pki/authorities/local/root.crt ~/caddy-root.crt && sudo chown $USER ~/caddy-root.crt
 for d in ~/.mozilla/firefox/*.default* ~/.config/mozilla/firefox/*.default*; do [ -f "$d/cert9.db" ] && certutil -A -n "Caddy Local CA" -t "C,," -i ~/caddy-root.crt -d sql:"$d"; done
 ```
+
+## Submodules
+
+Deploys include checked-out submodules as plain files. Ignored files inside them (like `node_modules`) are left out.
+An uninitialized submodule deploys as an empty directory, with a warning.

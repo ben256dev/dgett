@@ -31,6 +31,15 @@ var (
 	hex7     = regexp.MustCompile(`^[0-9a-f]{7}$`)
 )
 
+// appName is the app name for a .dgett name, which may be a domain:
+// "ben256.com" gives "ben256".
+func appName(name string) string {
+	if i := strings.LastIndex(name, "."); i > 0 {
+		name = name[:i]
+	}
+	return label(name)
+}
+
 func label(s string) string {
 	s = strings.ToLower(s)
 	s = nonLabel.ReplaceAllString(s, "-")
@@ -54,13 +63,24 @@ func planRoutes(req Request, cfg Config) (plan, error) {
 	if name == "" {
 		name = req.Repo
 	}
-	p := plan{app: label(name), files: map[string]string{}}
+	p := plan{app: appName(name), files: map[string]string{}}
 	if p.app == "" {
 		return p, fmt.Errorf("cannot make an app name from %q, set name in .dgett", name)
 	}
 
+	base := p.app + ".localhost"
+	if req.Domain != "" {
+		if !domainRegexp.MatchString(req.Domain) {
+			return p, fmt.Errorf("invalid domain %q", req.Domain)
+		}
+		if req.Dirty || req.Branch == "" {
+			return p, fmt.Errorf("remote deploys need a branch checked out with no uncommitted changes")
+		}
+		base = req.Domain
+	}
+
 	if req.Dirty || req.Branch == "" {
-		h := req.Commit[:7] + "." + p.app + ".localhost"
+		h := req.Commit[:7] + "." + base
 		p.hosts = append(p.hosts, h)
 		p.files[h] = p.app + "--" + req.Commit[:7] + ".caddy"
 		return p, nil
@@ -74,14 +94,13 @@ func planRoutes(req Request, cfg Config) (plan, error) {
 		return p, fmt.Errorf("branch %q gives label %q, which looks like a commit digest", req.Branch, bl)
 	}
 	p.branch = req.Branch
-	h := bl + "." + p.app + ".localhost"
-	p.hosts = append(p.hosts, h)
-	p.files[h] = p.app + "--" + bl + ".caddy"
-
 	if cfg.Master != "" && req.Branch == cfg.Master {
-		h := p.app + ".localhost"
+		p.hosts = append(p.hosts, base)
+		p.files[base] = p.app + ".caddy"
+	} else {
+		h := bl + "." + base
 		p.hosts = append(p.hosts, h)
-		p.files[h] = p.app + ".caddy"
+		p.files[h] = p.app + "--" + bl + ".caddy"
 	}
 
 	mu.Lock()
@@ -103,6 +122,22 @@ func applyRoutes(d *Deploy, p plan) ([]string, error) {
 	for _, h := range p.hosts {
 		changes[filepath.Join(caddyDir, p.files[h])] = []byte(fmt.Sprintf("%s {\n\treverse_proxy unix/%s\n}\n", h, upstream))
 	}
+	// Drop routes this branch held that the plan no longer has, like
+	// main.<app> from before master stopped getting a branch host.
+	stale := map[string]string{}
+	if p.branch != "" {
+		mu.Lock()
+		for h, r := range routes {
+			if r.branch != p.branch || p.files[h] != "" {
+				continue
+			}
+			if r.file == p.app+".caddy" || strings.HasPrefix(r.file, p.app+"--") {
+				stale[h] = r.commit
+				changes[filepath.Join(caddyDir, r.file)] = nil
+			}
+		}
+		mu.Unlock()
+	}
 	if err := applyCaddy(changes); err != nil {
 		return nil, err
 	}
@@ -110,6 +145,14 @@ func applyRoutes(d *Deploy, p plan) ([]string, error) {
 	var urls []string
 	replaced := map[string]bool{}
 	mu.Lock()
+	for h, c := range stale {
+		if r := routes[h]; r != nil && r.commit == c {
+			delete(routes, h)
+			if c != d.Commit {
+				replaced[c] = true
+			}
+		}
+	}
 	for _, h := range p.hosts {
 		if r := routes[h]; r != nil && r.commit != d.Commit {
 			replaced[r.commit] = true
@@ -168,7 +211,56 @@ func hostsOf(commit string) []string {
 	return hosts
 }
 
+// caddyImports reports whether the Caddyfile has an uncommented import of
+// caddyDir, without which routes are written but never served.
+func caddyImports() (bool, error) {
+	data, err := os.ReadFile(caddyfile)
+	if err != nil {
+		return false, err
+	}
+	for _, l := range strings.Split(string(data), "\n") {
+		f := strings.Fields(l)
+		if len(f) >= 2 && f[0] == "import" && strings.HasPrefix(f[1], caddyDir+"/") {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// caddyConfig returns the --config caddy's systemd service starts with, or ""
+// if it can't tell.
+func caddyConfig() string {
+	out, err := exec.Command("systemctl", "show", "caddy", "-p", "ExecStart", "--value").Output()
+	if err != nil {
+		return ""
+	}
+	f := strings.Fields(string(out))
+	for i := 0; i+1 < len(f); i++ {
+		if f[i] == "--config" {
+			return f[i+1]
+		}
+	}
+	return ""
+}
+
 func applyCaddy(changes map[string][]byte) error {
+	for _, c := range changes {
+		if c == nil {
+			continue
+		}
+		if conf := caddyConfig(); conf != "" && conf != caddyfile {
+			return fmt.Errorf("caddy runs from \033[1;31m%s\033[0m, not \033[94m%s\033[0m, so deploying would replace its sites:\n\n\033[38;5;136m# move its sites into %s, then\nsudo systemctl revert caddy && sudo systemctl restart caddy\033[0m", conf, caddyfile, caddyfile)
+		}
+		ok, err := caddyImports()
+		if err != nil {
+			return err
+		}
+		if !ok {
+			line := "import " + caddyDir + "/*.caddy"
+			return fmt.Errorf("\033[94m%s\033[0m does not import \033[1;31m%s\033[0m, so no routes would be served:\n\n\033[38;5;136m# add to %s, then reload caddy\n%s\033[0m", caddyfile, caddyDir, caddyfile, line)
+		}
+		break
+	}
 	if err := os.MkdirAll(caddyDir, 0o755); err != nil {
 		return err
 	}
