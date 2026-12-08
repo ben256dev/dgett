@@ -18,12 +18,12 @@ import (
 	pathpkg "path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"syscall"
-	"text/tabwriter"
 	"time"
 	_ "time"
 )
@@ -37,6 +37,12 @@ const repoPath = "/var/lib/dgett/repo.git"
 var (
 	mu      sync.Mutex
 	deploys = map[string]*Deploy{}
+	lsIndex []string
+	pending struct {
+		pos    int
+		commit string
+		at     time.Time
+	}
 )
 
 const (
@@ -64,8 +70,24 @@ type Deploy struct {
 	Watch   bool      `json:"watch,omitempty"`
 	Branch  string    `json:"branch,omitempty"`
 	Path    string    `json:"path,omitempty"`
-	done    chan struct{}
-	w       *watcher
+	Index   int       `json:"index"`
+	App     string    `json:"app,omitempty"`
+	// EnvState is "ok", "empty" or "missing" for the env file.
+	EnvState string `json:"env_state,omitempty"`
+	Null     bool   `json:"null,omitempty"`
+	done     chan struct{}
+	w        *watcher
+	ln       net.Listener
+}
+
+func (d Deploy) localName() string {
+	if d.Null {
+		return d.App
+	}
+	if d.EnvFile == "" {
+		return ""
+	}
+	return strings.TrimSuffix(filepath.Base(d.EnvFile), ".env")
 }
 
 type Request struct {
@@ -79,6 +101,8 @@ type Request struct {
 	Path   string `json:"path,omitempty"`
 	Domain string `json:"domain,omitempty"`
 	Env    string `json:"env,omitempty"`
+	Index  bool   `json:"index,omitempty"`
+	Pos    int    `json:"pos"`
 }
 
 type Response struct {
@@ -90,6 +114,9 @@ type Response struct {
 	Template string   `json:"template,omitempty"`
 	Env      string   `json:"env,omitempty"`
 	EnvApp   string   `json:"env_app,omitempty"`
+	// Cancelled is the "dgett rm N" whose pending confirmation this
+	// request cancelled.
+	Cancelled string `json:"cancelled,omitempty"`
 }
 
 type Config struct {
@@ -103,8 +130,6 @@ type Config struct {
 	Watch        []string          `toml:"watch"`
 	Remotes      map[string]string `toml:"remotes"`
 }
-
-const configHint = "\nexample .dgett:\n" + configTemplate
 
 const configTemplate = `dependencies = ["go"]
 build = "go build -o app ."
@@ -152,10 +177,10 @@ func export(commit, dir string) error {
 	}
 	if err := archive.Run(); err != nil {
 		extract.Wait()
-		return fmt.Errorf("git archive: %v: %s", err, archiveErr.String())
+		return msgErr("deploy.git_archive", "err", err, "output", archiveErr.String())
 	}
 	if err := extract.Wait(); err != nil {
-		return fmt.Errorf("tar: %v: %s", err, extractErr.String())
+		return msgErr("deploy.tar", "err", err, "output", extractErr.String())
 	}
 	return nil
 }
@@ -171,12 +196,12 @@ func deploy(req Request, cfg Config) Response {
 	mu.Unlock()
 	if !exists {
 		var resp Response
-		if d, resp = start(req.Commit, p.app, "https://"+p.hosts[0], cfg); d == nil {
+		if d, resp = start(req.Commit, req.Branch, p.app, "https://"+p.hosts[0], cfg); d == nil {
 			return resp
 		}
 	}
 
-	urls, err := applyRoutes(d, p)
+	urls, err := applyRoutes(d, p, savedDeployment{ID: d.Commit, Req: req})
 	if err != nil {
 		if !exists {
 			stop(req.Commit)
@@ -223,17 +248,17 @@ func appDirs(app string) (data, env string, err error) {
 	return data, env, nil
 }
 
-func start(commit, app, url string, cfg Config) (*Deploy, Response) {
+func start(commit, branch, app, url string, cfg Config) (*Deploy, Response) {
 	data, env, err := appDirs(app)
 	if err != nil {
-		return nil, Response{Error: "app folders: " + err.Error()}
+		return nil, Response{Error: msg("deploy.app_folders", "err", err)}
 	}
 
 	dir := filepath.Join(buildsDir, commit)
 	if _, err := os.Stat(dir); errors.Is(err, fs.ErrNotExist) {
 		if err := export(commit, dir); err != nil {
 			os.RemoveAll(dir)
-			return nil, Response{Error: "export failed: " + err.Error()}
+			return nil, Response{Error: msg("deploy.export_failed", "err", err)}
 		}
 	}
 
@@ -248,16 +273,16 @@ func start(commit, app, url string, cfg Config) (*Deploy, Response) {
 		out, err := build.CombinedOutput()
 		buildTime = time.Since(t)
 		if err != nil {
-			return nil, Response{Error: "build failed:\n" + string(out)}
+			return nil, Response{Error: msg("deploy.build_failed", "output", string(out))}
 		}
 	}
 
 	os.MkdirAll(logsDir, 0o755)
 	if err := os.MkdirAll(appRunDir, 0o750); err != nil {
-		return nil, Response{Error: "socket folder: " + err.Error()}
+		return nil, Response{Error: msg("deploy.socket_folder", "err", err)}
 	}
 	if err := os.Chown(appRunDir, int(appCred.Uid), int(appCred.Gid)); err != nil {
-		return nil, Response{Error: "socket folder: " + err.Error()}
+		return nil, Response{Error: msg("deploy.socket_folder", "err", err)}
 	}
 	sock := filepath.Join(appRunDir, commit+".sock")
 	report := filepath.Join(appRunDir, commit+".report")
@@ -266,7 +291,7 @@ func start(commit, app, url string, cfg Config) (*Deploy, Response) {
 
 	logf, err := os.OpenFile(filepath.Join(logsDir, commit+".log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
-		return nil, Response{Error: "log file: " + err.Error()}
+		return nil, Response{Error: msg("deploy.log_file", "err", err)}
 	}
 	logStart, _ := logf.Seek(0, io.SeekEnd)
 	if cfg.Build != "" {
@@ -280,11 +305,12 @@ func start(commit, app, url string, cfg Config) (*Deploy, Response) {
 	run.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Credential: appCred}
 	if err := run.Start(); err != nil {
 		logf.Close()
-		return nil, Response{Error: "start failed: " + err.Error()}
+		return nil, Response{Error: msg("deploy.start_failed", "err", err)}
 	}
 
 	d := &Deploy{
 		Commit:  commit,
+		Branch:  branch,
 		PID:     run.Process.Pid,
 		Started: time.Now(),
 		Socket:  sock,
@@ -307,7 +333,7 @@ func start(commit, app, url string, cfg Config) (*Deploy, Response) {
 		if r, ok := readReport(report, app); ok && len(r.MissingEnv) > 0 {
 			return nil, missingEnvError(r, app)
 		}
-		return nil, Response{Error: "start failed: " + err.Error() + "\n" + tail}
+		return nil, Response{Error: msg("deploy.start_failed_log", "err", err, "log", tail)}
 	}
 	readReport(report, app)
 	return d, Response{OK: true}
@@ -330,15 +356,15 @@ func readReport(path, app string) (dgettenv.Report, bool) {
 
 func envTemplate(app string) Response {
 	if label(app) != app || app == "" {
-		return Response{Error: fmt.Sprintf("invalid app name %q", app)}
+		return Response{Error: msg("env.bad_app", "app", app)}
 	}
 	data, err := os.ReadFile(filepath.Join(keysDir, app+".json"))
 	if err != nil {
-		return Response{Error: "no env template for " + app + " yet, deploy it with dgett first"}
+		return Response{Error: msg("env.no_template", "app", app)}
 	}
 	var keys []dgettenv.Key
 	if err := json.Unmarshal(data, &keys); err != nil {
-		return Response{Error: "env template for " + app + ": " + err.Error()}
+		return Response{Error: msg("env.template_error", "app", app, "err", err)}
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "# %s\n", filepath.Join(envDir, app+".env"))
@@ -358,7 +384,7 @@ func envTemplate(app string) Response {
 
 func envGet(app string) Response {
 	if label(app) != app || app == "" {
-		return Response{Error: fmt.Sprintf("invalid app name %q", app)}
+		return Response{Error: msg("env.bad_app", "app", app)}
 	}
 	data, err := os.ReadFile(filepath.Join(envDir, app+".env"))
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -369,11 +395,11 @@ func envGet(app string) Response {
 
 func envSet(app, env string) Response {
 	if label(app) != app || app == "" {
-		return Response{Error: fmt.Sprintf("invalid app name %q", app)}
+		return Response{Error: msg("env.bad_app", "app", app)}
 	}
 	_, path, err := appDirs(app)
 	if err != nil {
-		return Response{Error: "app folders: " + err.Error()}
+		return Response{Error: msg("deploy.app_folders", "err", err)}
 	}
 	f, err := os.CreateTemp(envDir, "."+app+".env.*")
 	if err != nil {
@@ -395,39 +421,35 @@ func envSet(app, env string) Response {
 		err = os.Rename(tmp, path)
 	}
 	if err != nil {
-		return Response{Error: "write " + path + ": " + err.Error()}
+		return Response{Error: msg("env.write_failed", "path", path, "err", err)}
 	}
 	return Response{OK: true}
 }
 
 func missingEnvError(r dgettenv.Report, app string) Response {
 	const shown = 3
-	var red []string
-	for i, k := range r.MissingEnv {
-		if i == shown {
-			red = append(red, "...")
-			break
-		}
-		red = append(red, "\033[1;31m"+k+"\033[0m")
+	keys := r.MissingEnv
+	if len(keys) > shown {
+		keys = append(keys[:shown:shown], "...")
 	}
-	noun := "env keys"
-	if len(r.MissingEnv) == 1 {
-		noun = "env key"
-	}
-	hint := ""
+	h := ""
 	if len(r.Keys) > 0 {
-		hint = fmt.Sprintf("\033[38;5;136m%-40s# for .env template\033[0m\n", "dgett "+app+".env")
+		h = hint("env.template_hint", "app", app)
 	}
 	if fi, err := os.Stat(r.EnvFile); err == nil && fi.Size() == 0 && strings.HasPrefix(r.EnvFile, envDir+"/") {
 		return Response{
-			Error:  "\033[94m" + r.EnvFile + "\033[0m was automatically created. It is empty and needs populated:",
-			Hint:   hint,
+			Error:  msg("env.created_empty", "file", r.EnvFile),
+			Hint:   h,
 			EnvApp: app,
 		}
 	}
+	key := "env.missing"
+	if len(r.MissingEnv) == 1 {
+		key = "env.missing_one"
+	}
 	return Response{
-		Error:  fmt.Sprintf("missing \033[1;31m%d\033[0m ", len(r.MissingEnv)) + noun + " " + strings.Join(red, ", ") + " in \033[94m" + r.EnvFile + "\033[0m:",
-		Hint:   hint,
+		Error:  msg(key, "n", len(r.MissingEnv), "keys", strings.Join(keys, ", "), "file", r.EnvFile),
+		Hint:   h,
 		EnvApp: app,
 	}
 }
@@ -437,13 +459,13 @@ func remove(commit string) Response {
 	_, ok := deploys[commit]
 	mu.Unlock()
 	if !ok {
-		return Response{Error: "not deployed: " + commit}
+		return Response{Error: msg("deploy.not_deployed", "commit", commit)}
 	}
 	if err := unroute(commit); err != nil {
 		return Response{Error: err.Error()}
 	}
-	stop(commit)
-	forgetWatch(commit)
+	forgetDeployment(commit)
+	retire(commit)
 	return Response{OK: true}
 }
 
@@ -465,6 +487,11 @@ func stop(commit string) {
 	if !ok {
 		return
 	}
+	if d.Null {
+		d.ln.Close()
+		close(d.done)
+		return
+	}
 
 	for _, g := range draining {
 		syscall.Kill(-g.pid, syscall.SIGKILL)
@@ -477,8 +504,16 @@ func stop(commit string) {
 
 	gitMu.Lock()
 	os.RemoveAll(filepath.Join(buildsDir, commit))
-	exec.Command("git", "--git-dir="+repoPath, "update-ref", "-d", "refs/dgett/"+commit).Run()
 	gitMu.Unlock()
+}
+
+func retire(id string) {
+	stop(id)
+	if hashRegexp.MatchString(id) {
+		gitMu.Lock()
+		defer gitMu.Unlock()
+		exec.Command("git", "--git-dir="+repoPath, "update-ref", "-d", "refs/dgett/"+id).Run()
+	}
 }
 
 func killGroup(pid int, done chan struct{}) {
@@ -491,7 +526,7 @@ func killGroup(pid int, done chan struct{}) {
 	}
 }
 
-func list() Response {
+func list(index bool) Response {
 	mu.Lock()
 	defer mu.Unlock()
 	out := make([]Deploy, 0, len(deploys))
@@ -504,10 +539,28 @@ func list() Response {
 			c.Running = true
 		}
 		c.Hosts = hostsOf(d.Commit)
+		if !d.Null && d.EnvFile != "" {
+			c.EnvState = envState(d.EnvFile)
+		}
 		sort.Strings(c.Hosts)
 		out = append(out, c)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Started.Before(out[j].Started) })
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].Started.Equal(out[j].Started) {
+			return out[i].Started.Before(out[j].Started)
+		}
+		return out[i].Commit < out[j].Commit
+	})
+	if index {
+		pending.commit = ""
+		lsIndex = make([]string, len(out))
+		for i := range out {
+			lsIndex[i] = out[i].Commit
+		}
+	}
+	for i := range out {
+		out[i].Index = slices.Index(lsIndex, out[i].Commit)
+	}
 	return Response{OK: true, Deploys: out}
 }
 
@@ -517,11 +570,20 @@ func handle(conn net.Conn) {
 
 	var req Request
 	if err := json.NewDecoder(conn).Decode(&req); err != nil {
-		enc.Encode(Response{Error: "bad request: " + err.Error()})
+		enc.Encode(Response{Error: msg("daemon.bad_request", "err", err)})
 		return
+	}
+	var cancelled string
+	if req.Cmd != "rmpos" {
+		mu.Lock()
+		cancelled = takePending(-1, "")
+		mu.Unlock()
 	}
 
 	switch req.Cmd {
+	case "reset":
+		enc.Encode(Response{OK: true, Cancelled: cancelled})
+
 	case "deploy":
 		if resp := checkCommit(req.Commit); resp != nil {
 			enc.Encode(resp)
@@ -534,15 +596,11 @@ func handle(conn net.Conn) {
 		}
 		if missing := missingDeps(cfg.Dependencies); len(missing) > 0 {
 			host, _ := os.Hostname()
-			red := make([]string, len(missing))
-			for i, m := range missing {
-				red[i] = "\033[1;31m" + m + "\033[0m"
-			}
-			noun := "dependencies"
+			key := "deps.missing"
 			if len(missing) == 1 {
-				noun = "dependency"
+				key = "deps.missing_one"
 			}
-			enc.Encode(Response{Error: fmt.Sprintf("missing \033[1;31m%d\033[0m ", len(missing)) + noun + " " + strings.Join(red, ", ") + " for user \033[94m" + appUser + "@" + host + "\033[0m:", Hint: installHint(missing)})
+			enc.Encode(Response{Error: msg(key, "n", len(missing), "deps", strings.Join(missing, ", "), "user", appUser+"@"+host), Hint: installHint(missing)})
 			return
 		}
 		opMu.Lock()
@@ -557,12 +615,12 @@ func handle(conn net.Conn) {
 			return
 		}
 		if missing := missingDeps(cfg.Dependencies); len(missing) > 0 {
-			enc.Encode(Response{Error: fmt.Sprintf("missing \033[1;31m%d\033[0m dependencies: ", len(missing)) + strings.Join(missing, ", "), Hint: installHint(missing)})
+			enc.Encode(Response{Error: msg("deps.missing_watch", "n", len(missing), "deps", strings.Join(missing, ", ")), Hint: installHint(missing)})
 			return
 		}
 		uid, err := peerUID(conn)
 		if err != nil {
-			enc.Encode(Response{Error: "peer credentials: " + err.Error()})
+			enc.Encode(Response{Error: msg("daemon.peer_credentials", "err", err)})
 			return
 		}
 		opMu.Lock()
@@ -571,19 +629,13 @@ func handle(conn net.Conn) {
 		enc.Encode(out)
 
 	case "rm":
-		mu.Lock()
-		d := deploys[req.Commit]
-		mu.Unlock()
-		if d == nil || d.w == nil {
-			if resp := checkCommit(req.Commit); resp != nil {
-				enc.Encode(resp)
-				return
-			}
-		}
-		opMu.Lock()
-		resp := remove(req.Commit)
-		opMu.Unlock()
-		enc.Encode(resp)
+		enc.Encode(rmChecked(req.Commit))
+
+	case "rmpos":
+		enc.Encode(rmPos(req.Pos))
+
+	case "null":
+		enc.Encode(nullDeploy(req.App, req.Branch))
 
 	case "env":
 		enc.Encode(envTemplate(req.App))
@@ -598,10 +650,10 @@ func handle(conn net.Conn) {
 		enc.Encode(resp)
 
 	case "ls":
-		enc.Encode(list())
+		enc.Encode(list(req.Index))
 
 	default:
-		enc.Encode(Response{Error: fmt.Sprintf("unknown command %q", req.Cmd)})
+		enc.Encode(Response{Error: msg("daemon.unknown_command", "cmd", req.Cmd)})
 	}
 }
 
@@ -670,7 +722,7 @@ func snapshotDir(dir string) (commit string, clean bool, expanded bool, err erro
 		link := strings.Fields(meta)[1]
 		sub := filepath.Join(dir, path)
 		if _, err := os.Stat(filepath.Join(sub, ".git")); err != nil {
-			fmt.Fprintf(os.Stderr, "submodule %s is not checked out; its files won't be deployed (git submodule update --init %s)\n", path, path)
+			say("snapshot.submodule", "path", path)
 			continue
 		}
 		subCommit, subClean, _, err := snapshotDir(sub)
@@ -816,13 +868,74 @@ func push_snapshot(conn net.Conn) string {
 
 var hashRegexp = regexp.MustCompile(`^[0-9a-f]{40}$`)
 
+func rmChecked(commit string) Response {
+	mu.Lock()
+	d := deploys[commit]
+	mu.Unlock()
+	if d == nil || (d.w == nil && !d.Null) {
+		if resp := checkCommit(commit); resp != nil {
+			return *resp
+		}
+	}
+	opMu.Lock()
+	defer opMu.Unlock()
+	return remove(commit)
+}
+
+const confirmWindow = time.Minute
+
+// takePending clears the pending confirmation and returns the command it
+// was for, unless it was for pos and commit (or had expired). mu is held.
+func takePending(pos int, commit string) string {
+	p := pending
+	pending.commit = ""
+	if p.commit == "" || time.Since(p.at) >= confirmWindow || (p.pos == pos && p.commit == commit) {
+		return ""
+	}
+	return fmt.Sprintf("dgett rm %d", p.pos)
+}
+
+func rmPos(pos int) Response {
+	mu.Lock()
+	if pos < 0 || pos >= len(lsIndex) {
+		cancelled := takePending(-1, "")
+		mu.Unlock()
+		e, h := errHint("rm.no_index", "n", pos)
+		return Response{Error: e, Hint: h, Cancelled: cancelled}
+	}
+	commit := lsIndex[pos]
+	d := deploys[commit]
+	if d == nil {
+		cancelled := takePending(-1, "")
+		mu.Unlock()
+		e, h := errHint("rm.index_gone", "n", pos)
+		return Response{Error: e, Hint: h, Cancelled: cancelled}
+	}
+	c := *d
+	confirmed := pending.commit == commit && pending.pos == pos && time.Since(pending.at) < confirmWindow
+	cancelled := takePending(pos, commit)
+	if !confirmed {
+		pending.pos, pending.commit, pending.at = pos, commit, time.Now()
+	}
+	mu.Unlock()
+	if !confirmed {
+		e, h := errHint("rm.confirm_index", "target", rmTarget(c), "n", pos)
+		return Response{Error: e, Hint: h, Cancelled: cancelled}
+	}
+	resp := rmChecked(commit)
+	if resp.OK {
+		resp.Deploys = []Deploy{c}
+	}
+	return resp
+}
+
 func checkCommit(commit string) *Response {
 	if !hashRegexp.MatchString(commit) {
-		return &Response{Error: fmt.Sprintf("invalid commit %q", commit)}
+		return &Response{Error: msg("deploy.bad_commit", "commit", commit)}
 	}
 	check := exec.Command("git", "--git-dir="+repoPath, "cat-file", "-e", commit+"^{commit}")
 	if check.Run() != nil {
-		return &Response{Error: "commit " + commit[:7] + " not in repo, did the push fail?"}
+		return &Response{Error: msg("deploy.commit_missing", "commit", commit[:7])}
 	}
 	return nil
 }
@@ -840,36 +953,61 @@ func missingDeps(deps []string) []string {
 func parseConfig(raw string) (Config, *Response) {
 	var cfg Config
 	if strings.TrimSpace(raw) == "" {
-		return cfg, &Response{Error: "missing .dgett", Hint: configHint}
+		return cfg, &Response{Error: msg("config.missing"), Hint: hint("config.example", "template", configTemplate)}
 	}
 	md, err := toml.Decode(raw, &cfg)
 	var perr toml.ParseError
 	if errors.As(err, &perr) {
-		return cfg, &Response{Error: ".dgett: " + perr.ErrorWithPosition()}
+		return cfg, &Response{Error: msg("config.parse_error", "file", ".dgett", "err", perr.ErrorWithPosition())}
 	}
 	if err != nil {
-		return cfg, &Response{Error: ".dgett: " + perr.Error()}
+		return cfg, &Response{Error: msg("config.parse_error", "file", ".dgett", "err", err)}
 	}
 	if extra := md.Undecoded(); len(extra) > 0 {
-		return cfg, &Response{Error: fmt.Sprintf(".dgett: unknown key %q", extra[0].String()), Hint: configHint}
+		return cfg, &Response{Error: msg("config.unknown_key", "file", ".dgett", "key", extra[0].String()), Hint: hint("config.example", "template", configTemplate)}
 	}
 	if cfg.Run == "" {
-		return cfg, &Response{Error: ".dgett: run is required", Hint: configHint}
+		return cfg, &Response{Error: msg("config.run_required"), Hint: hint("config.example", "template", configTemplate)}
 	}
-	for name, target := range cfg.Remotes {
-		if label(name) != name || name == "ls" || name == "rm" {
-			return cfg, &Response{Error: fmt.Sprintf(".dgett: bad remote name %q", name)}
-		}
-		if target == "" || strings.HasPrefix(target, "-") {
-			return cfg, &Response{Error: fmt.Sprintf(".dgett: bad remote %q, want an ssh host", name)}
-		}
+	if resp := validateRemotes(".dgett", cfg.Remotes); resp != nil {
+		return cfg, resp
 	}
 	for _, p := range cfg.Watch {
 		if _, err := pathpkg.Match(p, ""); err != nil {
-			return cfg, &Response{Error: fmt.Sprintf(".dgett: bad watch pattern %q", p)}
+			return cfg, &Response{Error: msg("config.bad_watch", "pattern", p)}
 		}
 	}
 	return cfg, nil
+}
+
+// resetConfirm cancels a pending "dgett rm N" confirmation, so that only
+// running the same command twice in a row confirms it.
+func resetConfirm() {
+	conn, err := net.DialTimeout("unix", sockPath, time.Second)
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(time.Second))
+	json.NewEncoder(conn).Encode(Request{Cmd: "reset"})
+	var resp Response
+	json.NewDecoder(conn).Decode(&resp)
+	cancelledConfirm = resp.Cancelled
+}
+
+// cancelledConfirm is printed when the client exits, after all other output.
+var cancelledConfirm string
+
+func printCancelled() {
+	if cancelledConfirm != "" {
+		say("rm.cancelled", "cmd", cancelledConfirm)
+		cancelledConfirm = ""
+	}
+}
+
+func exit(code int) {
+	printCancelled()
+	os.Exit(code)
 }
 
 func parsecommand() string {
@@ -882,48 +1020,61 @@ func parsecommand() string {
 func request(req Request) Response {
 	conn, err := net.Dial("unix", sockPath)
 	if err != nil {
-		log.Fatal("daemon not running: ", err)
+		fatal("daemon.not_running", "err", err)
 	}
 	defer conn.Close()
 	if err := json.NewEncoder(conn).Encode(req); err != nil {
-		log.Fatal("send: ", err)
+		fatal("daemon.send", "err", err)
 	}
 	var resp Response
 	if err := json.NewDecoder(conn).Decode(&resp); err != nil {
-		log.Fatal("no reply from daemon: ", err)
+		fatal("daemon.no_reply", "err", err)
+	}
+	if resp.Cancelled != "" {
+		cancelledConfirm = resp.Cancelled
 	}
 	if !resp.OK {
 		fmt.Fprintln(os.Stderr, resp.Error)
 		if resp.Hint != "" {
-			fmt.Fprintf(os.Stderr, "\n%s", resp.Hint)
+			fmt.Fprint(os.Stderr, resp.Hint)
 		}
-		os.Exit(1)
+		exit(1)
 	}
 	return resp
 }
 
 func main() {
 	log.SetFlags(0)
-	switch cmd := parsecommand(); cmd {
+	defer printCancelled()
+	cmd := parsecommand()
+	if cmd != "--daemon" && cmd != "--stdio" && !(cmd == "rm" && len(os.Args) == 3 && isPos(os.Args[2])) {
+		resetConfirm()
+	}
+	switch cmd {
 	case "--daemon":
 		extendPath()
 		loadAppUser()
 
 		ln := create_socket()
 		serveProxy()
-		go restoreWatches()
+		loadDeployments()
+		go restoreDeployments()
 		for {
 			conn, err := ln.Accept()
 			if err != nil {
-				log.Fatalf("failed to Accept", sockPath)
+				log.Fatalf("failed to accept on %s: %v", sockPath, err)
 			}
 			go handle(conn)
 		}
 
 	case "":
+		if plumbing() {
+			return
+		}
+		requireConfig(requireRepo())
 		conn, err := net.Dial("unix", sockPath)
 		if err != nil {
-			log.Fatal("daemon not running: ", err)
+			fatal("daemon.not_running", "err", err)
 		}
 		defer conn.Close()
 
@@ -936,56 +1087,10 @@ func main() {
 		stdio()
 
 	case "ls":
-		resp := request(Request{Cmd: "ls"})
-		w := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-		fmt.Fprintln(w, "COMMIT\tSTATE\tPID\tSTARTED\tENV\tHOSTS")
-		for _, d := range resp.Deploys {
-			state := "stopped"
-			if d.Running {
-				state = "running"
-			}
-			commit := d.Commit
-			if d.Watch {
-				commit = "watch"
-			} else {
-				commit = commit[:7]
-			}
-			fmt.Fprintf(w, "%s\t%s\t%d\t%s\t%s\t%s\n", commit, state, d.PID, d.Started.Format("2006-01-02 15:04"), d.EnvFile, strings.Join(d.Hosts, " "))
-		}
-		w.Flush()
-		fmt.Printf("\n\033[2mcaddy: %s  routes: %s/\033[0m\n", caddyfile, caddyDir)
+		lsCmd()
 
 	case "rm":
-		if len(os.Args) < 3 {
-			fmt.Fprintln(os.Stderr, "usage: dgett rm <commit|branch>")
-			os.Exit(2)
-		}
-		prefix := os.Args[2]
-		var matches []string
-		for _, d := range request(Request{Cmd: "ls"}).Deploys {
-			if d.Watch {
-				if prefix == d.Branch || prefix == label(d.Branch) {
-					request(Request{Cmd: "rm", Commit: d.Commit})
-					fmt.Println("removed", prefix)
-					return
-				}
-				continue
-			}
-			if strings.HasPrefix(d.Commit, prefix) {
-				matches = append(matches, d.Commit)
-			}
-		}
-		switch len(matches) {
-		case 0:
-			fmt.Fprintf(os.Stderr, "no deploy matches %s\n", prefix)
-			os.Exit(1)
-		case 1:
-			request(Request{Cmd: "rm", Commit: matches[0]})
-			fmt.Println("removed", matches[0][:7])
-		default:
-			fmt.Fprintf(os.Stderr, "%s is ambiguous: %s\n", prefix, strings.Join(matches, ", "))
-			os.Exit(1)
-		}
+		rmCmd(os.Args[2:])
 
 	case "basic.dgett", "full.dgett":
 		data, err := templates.ReadFile("templates/" + cmd)
@@ -995,21 +1100,11 @@ func main() {
 		os.Stdout.Write(data)
 
 	case "--help", "-h":
-		usageMsg := `usage: dgett [COMMAND]...
-  dgett               deploy repo over localhost
-  dgett ls            list managed processes
-  dgett rm            delete a process by commit or watched branch
-  dgett <app>.env     print an env file template for an app
-  dgett --daemon      run daemon
-  dgett -h | --help   print this message
-
-A .dgett file must be present to deploy. Templates available with "dgett basic.dgett" and "dgett full.dgett"`
-
-		fmt.Println(usageMsg)
-		fmt.Printf("Caddy routes are written to %s/ and loaded by %s\n", caddyDir, caddyfile)
+		sayOut("usage", "caddy_dir", caddyDir, "caddyfile", caddyfile)
 
 	default:
-		if remote(cmd, os.Args[2:]) {
+		rs := loadRemotes()
+		if remote(rs, cmd, os.Args[2:]) {
 			return
 		}
 		if app, ok := strings.CutSuffix(cmd, ".env"); ok {
@@ -1024,45 +1119,37 @@ A .dgett file must be present to deploy. Templates available with "dgett basic.d
 			fmt.Print(request(Request{Cmd: "env", App: app}).Template)
 			return
 		}
-		fmt.Fprintf(os.Stderr, "unknown command: \033[1;31m%s\033[0m\n", cmd)
-		top, err := exec.Command("git", "rev-parse", "--show-toplevel").Output()
-		if err != nil {
-			return
+		if len(os.Args) > 2 && isCommand(os.Args[2]) {
+			rs.unknownRemoteArgs(cmd, os.Args[2:])
+			exit(2)
 		}
-		data, err := os.ReadFile(filepath.Join(strings.TrimSpace(string(top)), ".dgett"))
-		if err != nil {
-			return
+		say("unknown_command", "cmd", cmd)
+		if allPos(os.Args[1:]) {
+			say("unknown_command.rm", "args", strings.Join(os.Args[1:], " "))
+			exit(2)
 		}
-		cfg, resp := parseConfig(string(data))
-		if resp != nil {
-			return
-		}
-		fmt.Fprintf(os.Stderr, "did you mean to deploy to remote \033[1;31m%s\033[0m?\n", cmd)
-		if len(cfg.Remotes) == 0 {
-			fmt.Fprintln(os.Stderr, "\033[94m.dgett\033[0m has no remotes")
-		} else {
-			names := make([]string, 0, len(cfg.Remotes))
-			for name := range cfg.Remotes {
-				names = append(names, "\033[94m"+name+"\033[0m")
-			}
-			sort.Strings(names)
-			fmt.Fprintln(os.Stderr, "\033[94m.dgett\033[0m remotes: "+strings.Join(names, ", "))
-		}
-		keys := make([]string, 0, len(cfg.Remotes))
-		for name := range cfg.Remotes {
-			keys = append(keys, name)
-		}
-		sort.Strings(keys)
-		var entries []string
-		for _, name := range keys {
-			entries = append(entries, name+" = "+strconv.Quote(cfg.Remotes[name]))
-		}
-		entries = append(entries, cmd+` = "user@host"`)
-		line := "remotes = { " + strings.Join(entries, ", ") + " }"
-		if len(line) < 40 {
-			fmt.Fprintf(os.Stderr, "\n\033[38;5;136m%-40s# add to .dgett\033[0m\n", line)
-		} else {
-			fmt.Fprintf(os.Stderr, "\n\033[38;5;136m# add to .dgett\n%s\033[0m\n", line)
-		}
+		rs.unknownRemote(cmd)
+		exit(2)
 	}
+}
+
+func editDistance(a, b string) int {
+	ar, br := []rune(a), []rune(b)
+	prev := make([]int, len(br)+1)
+	for j := range prev {
+		prev[j] = j
+	}
+	for i := 1; i <= len(ar); i++ {
+		cur := make([]int, len(br)+1)
+		cur[0] = i
+		for j := 1; j <= len(br); j++ {
+			cost := 1
+			if ar[i-1] == br[j-1] {
+				cost = 0
+			}
+			cur[j] = min(prev[j]+1, cur[j-1]+1, prev[j-1]+cost)
+		}
+		prev = cur
+	}
+	return prev[len(br)]
 }

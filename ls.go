@@ -1,0 +1,126 @@
+package main
+
+import (
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+)
+
+var lsHeaders = []string{"#", "name", "branch", "commit", "status", "uptime", "pid", "env", "hosts"}
+
+func lsCmd() {
+	resp := request(Request{Cmd: "ls", Index: true})
+	host, err := os.Hostname()
+	if err != nil || host == "" {
+		host = "dgett"
+	}
+	fmt.Print(renderTable(host, lsHeaders, lsRows(resp.Deploys, time.Now())))
+	sayOut("ls.footer", "caddyfile", caddyfile, "caddy_dir", caddyDir)
+}
+
+// uptime formats a duration like pm2: 45s, 12m, 3h, 6d.
+func uptime(d time.Duration) string {
+	switch {
+	case d < 0:
+		return "0s"
+	case d < time.Minute:
+		return fmt.Sprintf("%ds", int(d/time.Second))
+	case d < time.Hour:
+		return fmt.Sprintf("%dm", int(d/time.Minute))
+	case d < 24*time.Hour:
+		return fmt.Sprintf("%dh", int(d/time.Hour))
+	}
+	return fmt.Sprintf("%dd", int(d/(24*time.Hour)))
+}
+
+// envState reports whether an app's env file is missing, empty or set.
+func envState(path string) string {
+	fi, err := os.Stat(path)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return "missing"
+	case err != nil:
+		return ""
+	case fi.Size() == 0:
+		return "empty"
+	}
+	return "ok"
+}
+
+func lsRows(deploys []Deploy, now time.Time) [][]cell {
+	dash := cell{"-", style("ls.none")}
+	rows := make([][]cell, 0, len(deploys))
+	for i, d := range deploys {
+		name, branch := d.localName(), d.Branch
+
+		index := dash
+		if d.Index >= 0 {
+			index = cell{strconv.Itoa(d.Index), style("ls.index")}
+		}
+
+		nameCell := cell{name, style("ls.name")}
+		branchCell := cell{branch, ""}
+		if i > 0 && deploys[i-1].localName() == name {
+			nameCell.style = style("ls.same")
+			if deploys[i-1].Branch == branch {
+				branchCell.style = style("ls.same")
+			}
+		}
+
+		commit := cell{d.Commit[:min(7, len(d.Commit))], ""}
+		if d.Watch {
+			commit = cell{"watch", style("ls.watch")}
+		}
+
+		status := cell{"stopped", style("ls.stopped")}
+		switch {
+		case d.Null:
+			status = cell{"null", style("ls.null")}
+		case d.Running:
+			status = cell{"running", style("ls.running")}
+		}
+
+		up := cell{uptime(now.Sub(d.Started)), ""}
+		if !d.Running || d.Null {
+			up.style = style("ls.idle")
+		}
+
+		pid := cell{strconv.Itoa(d.PID), ""}
+		if d.Null {
+			pid = dash
+		}
+
+		env := dash
+		switch d.EnvState {
+		case "ok":
+			env = cell{"ok", style("ls.env.ok")}
+		case "empty":
+			env = cell{"empty", style("ls.env.empty")}
+		case "missing":
+			env = cell{"missing", style("ls.env.missing")}
+		}
+
+		rows = append(rows, []cell{index, nameCell, branchCell, commit, status, up, pid, env, hostsCell(d)})
+	}
+	return rows
+}
+
+// hostsCell lists a deploy's hosts. Hosts named after the commit or branch
+// are plain; any other host, such as the bare app host, is ls.host, but the
+// cell holds one style, so it is ls.host when the bare host is among them.
+func hostsCell(d Deploy) cell {
+	if len(d.Hosts) == 0 {
+		return cell{"-", style("ls.none")}
+	}
+	hosts := cell{strings.Join(d.Hosts, " "), ""}
+	for _, h := range d.Hosts {
+		if !strings.HasPrefix(h, d.Commit[:min(7, len(d.Commit))]+".") && !strings.HasPrefix(h, label(d.Branch)+".") {
+			hosts.style = style("ls.host")
+		}
+	}
+	return hosts
+}

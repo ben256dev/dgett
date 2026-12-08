@@ -2,7 +2,6 @@ package main
 
 import (
 	_ "embed"
-	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -115,36 +114,27 @@ func installHint(missing []string) string {
 		}
 	}
 
-	const yellow = "\033[38;5;136m"
-	const reset = "\033[0m"
-	type line struct{ cmd, url string }
-	var lines []line
-	width := 40
+	var cmds, urls []string
 	for _, name := range missing {
 		for _, s := range sources {
 			t, ok := s[name]
 			if !ok {
 				continue
 			}
-			l := line{url: t["url"]}
+			cmd := ""
 			if pkg := t[pm]; pkg != "" {
-				l.cmd = install + " " + pkg
+				cmd = install + " " + pkg
 			}
-			if l.cmd != "" || l.url != "" {
-				lines = append(lines, l)
-				width = max(width, len(l.cmd)+4)
+			if cmd != "" || t["url"] != "" {
+				cmds = append(cmds, cmd)
+				urls = append(urls, t["url"])
 			}
 			break
 		}
 	}
 
-	var b strings.Builder
-	for _, l := range lines {
-		if l.url == "" {
-			b.WriteString(yellow + l.cmd + reset + "\n")
-			continue
-		}
-		fmt.Fprintf(&b, "%s%-*s# %s%s\n", yellow, width, l.cmd, l.url, reset)
+	if len(cmds) == 0 {
+		return ""
 	}
-	return b.String()
+	return hint("deps.install", "cmds", cmds, "urls", urls)
 }

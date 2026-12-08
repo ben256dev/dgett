@@ -4,9 +4,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
-	"log"
 	"net"
 	"os"
 	"os/exec"
@@ -244,7 +242,7 @@ func (w *watcher) launch(id, envFile string) (*gen, int64, error) {
 	vars, err := godotenv.Read(envFile)
 	if err != nil {
 		logf.Close()
-		return nil, 0, fmt.Errorf("env file %s: %v", envFile, err)
+		return nil, 0, msgErr("env.read_error", "file", envFile, "err", err)
 	}
 	env := w.env()
 	for k, v := range vars {
@@ -299,7 +297,7 @@ func newWatcher(req Request, cfg Config, uid int, app, url, id string) (*watcher
 		}
 	}
 	if fi, err := os.Stat(req.Path); err != nil || !fi.IsDir() {
-		return nil, fmt.Errorf("worktree %s not found", req.Path)
+		return nil, msgErr("watch.no_worktree", "path", req.Path)
 	}
 
 	sockDir := filepath.Join(watchRunDir, id)
@@ -353,7 +351,7 @@ func newWatcher(req Request, cfg Config, uid int, app, url, id string) (*watcher
 
 func watchDeploy(req Request, cfg Config, uid int) Response {
 	if !watched(cfg.Watch, req.Branch) {
-		return Response{Error: fmt.Sprintf("branch %q is not in watch", req.Branch)}
+		return Response{Error: msg("watch.not_watched", "branch", req.Branch)}
 	}
 	r := req
 	r.Dirty = false
@@ -391,11 +389,11 @@ func watchDeploy(req Request, cfg Config, uid int) Response {
 
 	w, err := newWatcher(req, cfg, uid, p.app, "https://"+p.hosts[0], id)
 	if err != nil {
-		return Response{Error: "watch: " + err.Error()}
+		return Response{Error: msg("watch.error", "err", err)}
 	}
 	if out, err := w.build(id, false); err != nil {
 		unroute(id)
-		return Response{Error: "build failed:\n" + string(out)}
+		return Response{Error: msg("deploy.build_failed", "output", string(out))}
 	}
 	w.last = w.sig()
 
@@ -403,7 +401,7 @@ func watchDeploy(req Request, cfg Config, uid int) Response {
 	g, logStart, err := w.launch(id, envFile)
 	if err != nil {
 		unroute(id)
-		return Response{Error: "start failed: " + err.Error()}
+		return Response{Error: msg("deploy.start_failed", "err", err)}
 	}
 	d := &Deploy{
 		Commit:  id,
@@ -429,89 +427,17 @@ func watchDeploy(req Request, cfg Config, uid int) Response {
 			r.EnvFile = d.EnvFile
 			return missingEnvError(r, p.app)
 		}
-		return Response{Error: "start failed: " + err.Error() + "\n" + tail}
+		return Response{Error: msg("deploy.start_failed_log", "err", err, "log", tail)}
 	}
 	readReport(w.report, p.app)
 
-	urls, err := applyRoutes(d, p)
+	urls, err := applyRoutes(d, p, savedDeployment{ID: id, Req: req, UID: uid})
 	if err != nil {
 		stop(id)
 		return Response{Error: err.Error()}
 	}
 	go w.loop(d)
-	saveWatch(id, req, uid)
 	return Response{OK: true, URLs: urls}
-}
-
-const watchesFile = "/var/lib/dgett/watches.json"
-
-type savedWatch struct {
-	Req Request `json:"req"`
-	UID int     `json:"uid"`
-}
-
-var watchesMu sync.Mutex
-
-func readWatches() map[string]savedWatch {
-	m := map[string]savedWatch{}
-	if data, err := os.ReadFile(watchesFile); err == nil {
-		json.Unmarshal(data, &m)
-	}
-	return m
-}
-
-func writeWatches(m map[string]savedWatch) {
-	data, err := json.MarshalIndent(m, "", "  ")
-	if err != nil {
-		return
-	}
-	tmp := watchesFile + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err == nil {
-		os.Rename(tmp, watchesFile)
-	}
-}
-
-// saveWatch records a watch so it comes back after the daemon restarts.
-func saveWatch(id string, req Request, uid int) {
-	watchesMu.Lock()
-	defer watchesMu.Unlock()
-	m := readWatches()
-	m[id] = savedWatch{Req: req, UID: uid}
-	writeWatches(m)
-}
-
-func forgetWatch(id string) {
-	watchesMu.Lock()
-	defer watchesMu.Unlock()
-	m := readWatches()
-	if _, ok := m[id]; ok {
-		delete(m, id)
-		writeWatches(m)
-	}
-}
-
-// restoreWatches restarts every watch that was running when the daemon last
-// stopped. A watch that fails to come back stays saved and is retried on the
-// next daemon start.
-func restoreWatches() {
-	watchesMu.Lock()
-	m := readWatches()
-	watchesMu.Unlock()
-	for id, sw := range m {
-		cfg, resp := parseConfig(sw.Req.Config)
-		if resp != nil {
-			log.Printf("restore %s: %s", id, resp.Error)
-			continue
-		}
-		opMu.Lock()
-		out := watchDeploy(sw.Req, cfg, sw.UID)
-		opMu.Unlock()
-		if !out.OK {
-			log.Printf("restore %s: %s", id, out.Error)
-			continue
-		}
-		log.Printf("restored %s: %s", id, strings.Join(out.URLs, " "))
-	}
 }
 
 func (w *watcher) loop(d *Deploy) {
@@ -623,19 +549,19 @@ func (w *watcher) swap(d *Deploy) bool {
 	g, logStart, err := w.launch(id, d.EnvFile)
 	if err != nil {
 		w.logf(id, "start failed: %v", err)
-		w.hub.send("builderror", "start failed: "+err.Error())
+		w.hub.send("builderror", msg("deploy.start_failed", "err", err))
 		return false
 	}
 	if err := waitSocket(&Deploy{Socket: g.sock, done: g.done}, time.Minute); err != nil {
 		tail := logTail(id, logStart, 20)
 		killGroup(g.pid, g.done)
 		os.Remove(g.sock)
-		msg := "start failed: " + err.Error() + "\n" + tail
+		text := msg("deploy.start_failed_log", "err", err, "log", tail)
 		if r, ok := readReport(w.report, w.app); ok && len(r.MissingEnv) > 0 {
-			msg = "missing env keys in " + d.EnvFile + ": " + strings.Join(r.MissingEnv, ", ")
+			text = msg("watch.missing_env", "file", d.EnvFile, "keys", strings.Join(r.MissingEnv, ", "))
 		}
-		w.logf(id, "%s, keeping previous version", msg)
-		w.hub.send("builderror", msg)
+		w.logf(id, "%s, keeping previous version", text)
+		w.hub.send("builderror", text)
 		return false
 	}
 	readReport(w.report, w.app)

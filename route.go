@@ -1,7 +1,6 @@
 package main
 
 import (
-	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -65,16 +64,16 @@ func planRoutes(req Request, cfg Config) (plan, error) {
 	}
 	p := plan{app: appName(name), files: map[string]string{}}
 	if p.app == "" {
-		return p, fmt.Errorf("cannot make an app name from %q, set name in .dgett", name)
+		return p, msgErr("route.no_app_name", "name", name)
 	}
 
 	base := p.app + ".localhost"
 	if req.Domain != "" {
 		if !domainRegexp.MatchString(req.Domain) {
-			return p, fmt.Errorf("invalid domain %q", req.Domain)
+			return p, msgErr("route.bad_domain", "domain", req.Domain)
 		}
 		if req.Dirty || req.Branch == "" {
-			return p, fmt.Errorf("remote deploys need a branch checked out with no uncommitted changes")
+			return p, msgErr("route.remote_needs_branch")
 		}
 		base = req.Domain
 	}
@@ -88,10 +87,10 @@ func planRoutes(req Request, cfg Config) (plan, error) {
 
 	bl := label(req.Branch)
 	if bl == "" {
-		return p, fmt.Errorf("cannot make a URL label from branch %q", req.Branch)
+		return p, msgErr("route.no_label", "branch", req.Branch)
 	}
 	if hex7.MatchString(bl) {
-		return p, fmt.Errorf("branch %q gives label %q, which looks like a commit digest", req.Branch, bl)
+		return p, msgErr("route.label_is_digest", "branch", req.Branch, "label", bl)
 	}
 	p.branch = req.Branch
 	if cfg.Master != "" && req.Branch == cfg.Master {
@@ -107,13 +106,13 @@ func planRoutes(req Request, cfg Config) (plan, error) {
 	defer mu.Unlock()
 	for _, h := range p.hosts[:1] {
 		if r := routes[h]; r != nil && r.branch != p.branch {
-			return p, fmt.Errorf("branches %q and %q both map to %s", r.branch, p.branch, h)
+			return p, msgErr("route.collision", "a", r.branch, "b", p.branch, "host", h)
 		}
 	}
 	return p, nil
 }
 
-func applyRoutes(d *Deploy, p plan) ([]string, error) {
+func applyRoutes(d *Deploy, p plan, saved savedDeployment) ([]string, error) {
 	upstream := d.Socket
 	if d.w != nil {
 		upstream = proxySock
@@ -170,8 +169,9 @@ func applyRoutes(d *Deploy, p plan) ([]string, error) {
 	}
 	mu.Unlock()
 
+	saveDeployment(saved, p, changes)
 	for c := range replaced {
-		stop(c)
+		retire(c)
 	}
 	return urls, nil
 }
@@ -249,7 +249,7 @@ func applyCaddy(changes map[string][]byte) error {
 			continue
 		}
 		if conf := caddyConfig(); conf != "" && conf != caddyfile {
-			return fmt.Errorf("caddy runs from \033[1;31m%s\033[0m, not \033[94m%s\033[0m, so deploying would replace its sites:\n\n\033[38;5;136m# move its sites into %s, then\nsudo systemctl revert caddy && sudo systemctl restart caddy\033[0m", conf, caddyfile, caddyfile)
+			return msgErr("caddy.wrong_config", "config", conf, "caddyfile", caddyfile)
 		}
 		ok, err := caddyImports()
 		if err != nil {
@@ -257,7 +257,7 @@ func applyCaddy(changes map[string][]byte) error {
 		}
 		if !ok {
 			line := "import " + caddyDir + "/*.caddy"
-			return fmt.Errorf("\033[94m%s\033[0m does not import \033[1;31m%s\033[0m, so no routes would be served:\n\n\033[38;5;136m# add to %s, then reload caddy\n%s\033[0m", caddyfile, caddyDir, caddyfile, line)
+			return msgErr("caddy.no_import", "caddyfile", caddyfile, "caddy_dir", caddyDir, "line", line)
 		}
 		break
 	}
@@ -289,11 +289,11 @@ func applyCaddy(changes map[string][]byte) error {
 	}
 	if out, err := exec.Command("caddy", "validate", "--config", caddyfile).CombinedOutput(); err != nil {
 		restore()
-		return fmt.Errorf("caddy validate failed:\n%s", out)
+		return msgErr("caddy.validate_failed", "output", string(out))
 	}
 	if out, err := exec.Command("caddy", "reload", "--config", caddyfile).CombinedOutput(); err != nil {
 		restore()
-		return fmt.Errorf("caddy reload failed:\n%s", out)
+		return msgErr("caddy.reload_failed", "output", string(out))
 	}
 	return nil
 }
@@ -312,11 +312,11 @@ func waitSocket(d *Deploy, timeout time.Duration) error {
 		}
 		select {
 		case <-done:
-			return errors.New("app exited before creating its socket")
+			return msgErr("deploy.exited")
 		case <-time.After(100 * time.Millisecond):
 		}
 	}
-	return fmt.Errorf("app did not create %s within %s", d.Socket, timeout)
+	return msgErr("deploy.no_socket", "socket", d.Socket, "timeout", timeout)
 }
 
 func logTail(commit string, from int64, n int) string {

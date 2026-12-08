@@ -51,6 +51,15 @@ journalctl -u dgett -f
 
 ## Update existing dgett installation
 
+Rebuild the client:
+
+```bash
+go build -o dgett . && \
+sudo install -m 755 dgett /usr/local/bin/dgett
+```
+
+Also update the daemon:
+
 ```bash
 go build -o dgett . && \
 sudo install -m 755 dgett /usr/local/bin/dgett && \

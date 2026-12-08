@@ -1,0 +1,405 @@
+Every message dgett shows, and its colors. Rebuild after editing.
+
+[key]              starts a message; it runs to the next [key], trailing blank lines dropped
+{name}             a value from the code; a list repeats its line once per item, or drops it when empty
+<red>text</red>    text in a let's color; every let name below is a tag
+$ cmd # comment    a suggested command in the hint color, comment lined up at column 40
+$                  a blank line inside hints
+
+let <name> = <style>  # note
+                   a color for <name> tags and the code's style("name"), from any of: bold,
+                   italic, underline, a 256-color number or #rrggbb. 0-15 are the terminal's
+                   own: 1 red, 2 green, 3 yellow, 4 blue, 5 magenta, 6 cyan, 8 gray, and 9-15
+                   their bright versions
+
+Messages, after pm2 (chalk's colors)
+let red    = bold 1     # the thing that's wrong: chalk.red.bold, pm2's errored status
+let cyan   = bold 6     # names and paths: chalk.bold.cyan, pm2's ids and headers
+let orange = bold 208   # deployment ids
+let gray   = 8          # footnotes: chalk.gray, pm2's "disabled" and borders
+let yellow = bold 3     # notices: chalk.yellow.bold, pm2's restart status
+let hint   = bold 4     # suggested commands: chalk.bold.blue, pm2's "Use --update-env" hint
+
+The dgett ls table
+let table.border    = 8       # box drawing
+let table.title     = bold 15 # the host name in the top border
+let table.header    = bold 13 
+let ls.none         = 8       # a "-" for a value that doesn't apply
+let ls.index        = 214     # the # to rm by
+let ls.name         = bold 15 
+let ls.same         = 8     # a name or branch the row above already shows
+let ls.watch        = 4       # "watch" in place of a commit
+let ls.running      = 10
+let ls.stopped      = 1
+let ls.null         = 8
+let ls.idle         = 8     # uptime of an app that isn't running
+let ls.env.ok       = 10
+let ls.env.empty    = 3
+let ls.env.missing  = 1
+let ls.host         = bold    # hosts, when the app's own host is among them
+
+[usage]
+usage: dgett [COMMAND]...
+  dgett               deploy repo over localhost
+  dgett ls            list managed processes
+  dgett rm            delete a process by ls index, commit or localname:branch[:commit]
+  dgett <app>.env     print an env file template for an app
+  dgett --daemon      run daemon
+  dgett -h | --help   print this message
+
+dgett accepts extra plumbing commands via stdin:
+  echo help | dgett   print plumbing usage
+
+A .dgett file must be present to deploy. Templates available with "dgett basic.dgett" and "dgett full.dgett"
+Caddy routes are written to {caddy_dir}/ and loaded by {caddyfile}
+
+[unknown_command]
+unknown command: <red>{cmd}</red>
+
+[unknown_command.rm]
+did you mean to remove by ls index?
+
+$ dgett rm {args}
+
+[no_repo]
+dgett deploys the git repo in the current folder, and there isn't one here
+
+$ dgett ls # list deployments
+$ dgett -h # usage
+
+[daemon.not_running]
+daemon not running: {err}
+
+[daemon.send]
+send: {err}
+
+[daemon.no_reply]
+no reply from daemon: {err}
+
+[daemon.bad_request]
+bad request: {err}
+
+[daemon.peer_credentials]
+peer credentials: {err}
+
+[daemon.unknown_command]
+unknown command "{cmd}"
+
+[config.missing]
+missing .dgett
+
+[config.example]
+
+example .dgett:
+{template}
+
+[config.parse_error]
+{file}: {err}
+
+[config.unknown_key]
+{file}: unknown key "{key}"
+
+[config.run_required]
+.dgett: run is required
+
+[config.bad_watch]
+.dgett: bad watch pattern "{pattern}"
+
+[config.bad_remote_name]
+{file}: bad remote name "{name}"
+
+[config.bad_remote]
+{file}: bad remote "{name}", want an ssh host
+
+[deps.missing]
+missing <red>{n}</red> dependencies <red>{deps}</red> for user <cyan>{user}</cyan>:
+
+[deps.missing_one]
+missing <red>{n}</red> dependency <red>{deps}</red> for user <cyan>{user}</cyan>:
+
+[deps.missing_watch]
+missing <red>{n}</red> dependencies: {deps}
+
+[deps.install]
+$ {cmds} # {urls}
+
+[deploy.bad_commit]
+invalid commit "{commit}"
+
+[deploy.commit_missing]
+commit {commit} not in repo, did the push fail?
+
+[deploy.not_deployed]
+not deployed: {commit}
+
+[deploy.app_folders]
+app folders: {err}
+
+[deploy.export_failed]
+export failed: {err}
+
+[deploy.git_archive]
+git archive: {err}: {output}
+
+[deploy.tar]
+tar: {err}: {output}
+
+[deploy.build_failed]
+build failed:
+{output}
+
+[deploy.socket_folder]
+socket folder: {err}
+
+[deploy.log_file]
+log file: {err}
+
+[deploy.start_failed]
+start failed: {err}
+
+[deploy.start_failed_log]
+start failed: {err}
+{log}
+
+[deploy.exited]
+app exited before creating its socket
+
+[deploy.no_socket]
+app did not create {socket} within {timeout}
+
+[snapshot.submodule]
+submodule {path} is not checked out; its files won't be deployed (git submodule update --init {path})
+
+[route.no_app_name]
+cannot make an app name from "{name}", set name in .dgett
+
+[route.bad_domain]
+invalid domain "{domain}"
+
+[route.remote_needs_branch]
+remote deploys need a branch checked out with no uncommitted changes
+
+[route.no_label]
+cannot make a URL label from branch "{branch}"
+
+[route.label_is_digest]
+branch "{branch}" gives label "{label}", which looks like a commit digest
+
+[route.collision]
+branches "{a}" and "{b}" both map to {host}
+
+[caddy.wrong_config]
+caddy runs from <red>{config}</red>, not <cyan>{caddyfile}</cyan>, so deploying would replace its sites:
+
+$ # move its sites into {caddyfile}, then
+$ sudo systemctl revert caddy && sudo systemctl restart caddy
+
+[caddy.no_import]
+<cyan>{caddyfile}</cyan> does not import <red>{caddy_dir}</red>, so no routes would be served:
+
+$ # add to {caddyfile}, then reload caddy
+$ {line}
+
+[caddy.validate_failed]
+caddy validate failed:
+{output}
+
+[caddy.reload_failed]
+caddy reload failed:
+{output}
+
+[env.bad_app]
+invalid app name "{app}"
+
+[env.no_template]
+no env template for {app} yet, deploy it with dgett first
+
+[env.template_error]
+env template for {app}: {err}
+
+[env.write_failed]
+write {path}: {err}
+
+[env.read_error]
+env file {file}: {err}
+
+[env.created_empty]
+<cyan>{file}</cyan> was automatically created. It is empty and needs populated:
+
+[env.missing]
+missing <red>{n}</red> env keys <red>{keys}</red> in <cyan>{file}</cyan>:
+
+[env.missing_one]
+missing <red>{n}</red> env key <red>{keys}</red> in <cyan>{file}</cyan>:
+
+[env.template_hint]
+$ dgett {app}.env # for .env template
+
+[env.copy_hint]
+$ dgett {remote} {app}.env --copy # copy this machine's {app}.env
+
+[env.copy_empty]
+<cyan>{path}</cyan> is empty on this machine, nothing to copy
+
+[env.copied]
+copied <cyan>{path}</cyan> to <cyan>{target}</cyan>
+
+[watch.not_watched]
+branch "{branch}" is not in watch
+
+[watch.error]
+watch: {err}
+
+[watch.no_worktree]
+worktree {path} not found
+
+[watch.missing_env]
+missing env keys in {file}: {keys}
+
+[ls.footer]
+
+<gray>caddy: {caddyfile}  routes: {caddy_dir}/</gray>
+
+[rm.usage]
+missing deployment identifier
+
+$ dgett rm <N|commit|localname:branch[:commit]>... # usage
+
+[rm.removed]
+removed <orange>{target}</orange>
+
+[rm.ambiguous]
+<orange>{arg}</orange> is ambiguous, it matches {n} deployments
+
+$ dgett rm {targets}
+
+[rm.pick_commit]
+specify a commit for <orange>{arg}</orange>, it matches {n} deployments
+
+$ dgett rm {targets}
+$ dgett rm {all}
+
+[rm.pick_branch]
+specify a branch for <orange>{name}</orange>
+
+$ dgett rm {targets}
+
+[rm.no_match]
+no deployment matches <red>{arg}</red>
+
+$ dgett rm {targets}
+
+[rm.no_match.none]
+no deployment matches <red>{arg}</red>
+
+$ dgett ls # list deployments
+
+[rm.no_index]
+no deployment <red>#{n}</red>
+
+$ dgett ls # list deployments
+
+[rm.index_gone]
+deployment <red>#{n}</red> was removed since the last <cyan>dgett ls</cyan>
+
+$ dgett ls # list deployments
+
+[rm.confirm]
+are you sure you want to delete <orange>{names}</orange>?
+
+$ run to confirm:
+$ dgett rm {args}
+
+[rm.confirm_index]
+are you sure you want to delete <orange>{target}</orange>?
+
+$ run again to confirm:
+$ dgett rm {n}
+
+[rm.cancelled]
+<yellow>cancelled pending {cmd}</yellow>
+
+[plumbing.usage]
+usage: echo [COMMAND]... | dgett
+  null <localname> <branch>   deploy a null app
+  help                        print this message
+
+[plumbing.unknown]
+unknown plumbing command: <red>{cmd}</red>
+
+$ echo help | dgett # plumbing usage
+
+[plumbing.bad_null]
+invalid null deploy "{app}" "{branch}"
+
+[plumbing.null_socket]
+null socket: {err}
+
+[remote.bad_domain]
+<red>"name = {app}"</red> can only work for local deployments
+for remote deployments use a valid domain name
+
+$ name = "{name}.com" # add ".net", ".dev", ".org", ... to .dgett
+
+[remote.dirty]
+dirty working directory, stash or commit your work before deploying
+
+$ git stash && dgett {remote}
+
+[remote.detached]
+detached HEAD, {remote} only takes branches
+
+[remote.missing_repo]
+<cyan>{target}</cyan> is missing <red>{path}</red>
+
+$ ssh {target} # follow "Permissions and Setup" in README
+
+[remote.push_failed]
+push to <cyan>{target}</cyan> failed:
+{reason}
+
+[remote.unreachable]
+
+could not reach remote <cyan>{name}</cyan>, check its target in <cyan>{file}</cyan>:
+
+[remote.placeholder]
+remote <cyan>{name}</cyan> in <cyan>{file}</cyan> is still the placeholder <red>{target}</red>:
+
+[remote.conflict]
+remote <red>{name}</red> is <cyan>{global_target}</cyan> in <cyan>{global_file}</cyan>
+but <cyan>{local_target}</cyan> in <cyan>{local_file}</cyan>
+
+they must match:
+$ {local_entry} # in {global_file}
+$ {global_entry} # in {local_file}
+
+[remote.list_header]
+remotes:
+
+[remote.did_you_mean]
+did you mean to deploy to remote <cyan>{names}</cyan>?
+
+$ dgett {close} # deploy to {close}
+
+[remote.unknown]
+did you mean to deploy to remote <red>{cmd}</red>?
+
+[remote.none]
+no remotes in <cyan>{global}</cyan>
+
+[remote.none_local]
+no remotes in <cyan>{global}</cyan> or <cyan>.dgett</cyan>
+
+[remote.add_local]
+$ {table} # add to .dgett
+
+[remote.add_global]
+$ {table} # add to {global}
+
+[remote.unknown_args]
+unknown remote: <red>{name}</red>
+
+[remote.did_you_mean_args]
+did you mean remote <cyan>{names}</cyan>?
+
+$ dgett {close} {rest} # run {cmd} on {close}
