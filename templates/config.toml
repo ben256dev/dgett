@@ -1,0 +1,5 @@
+remotes = { myserver = "user@host" }
+notify = "https://ntfy.sh/<topic>"
+
+# remotes:          ssh hosts for dgett <remote> <command>..., in every repo
+# notify:           POSTed to when an "echo ntfy | dgett <cmd>... &" ends

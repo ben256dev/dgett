@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-var lsHeaders = []string{"#", "name", "branch", "commit", "status", "uptime", "pid", "env", "hosts"}
+var lsHeaders = []string{"id", "name", "branch", "commit", "status", "uptime", "pid", "env", "host"}
 
 func lsCmd() {
 	resp := request(Request{Cmd: "ls", Index: true})
@@ -18,7 +18,11 @@ func lsCmd() {
 	if err != nil || host == "" {
 		host = "dgett"
 	}
-	fmt.Print(renderTable(host, lsHeaders, lsRows(resp.Deploys, time.Now())))
+	rows := lsRows(resp.Deploys, time.Now())
+	for _, row := range rows {
+		linkHosts(&row[len(row)-1])
+	}
+	fmt.Print(renderTable(host, lsHeaders, rows))
 	sayOut("ls.footer", "caddyfile", caddyfile, "caddy_dir", caddyDir)
 }
 
@@ -54,6 +58,7 @@ func envState(path string) string {
 func lsRows(deploys []Deploy, now time.Time) [][]cell {
 	dash := cell{"-", style("ls.none")}
 	rows := make([][]cell, 0, len(deploys))
+	colors := map[string]string{}
 	for i, d := range deploys {
 		name, branch := d.localName(), d.Branch
 
@@ -62,29 +67,43 @@ func lsRows(deploys []Deploy, now time.Time) [][]cell {
 			index = cell{strconv.Itoa(d.Index), style("ls.index")}
 		}
 
-		nameCell := cell{name, style("ls.name")}
+		if _, ok := colors[name]; !ok {
+			colors[name] = nameColor(len(colors))
+		}
+		nameCell := cell{name, colors[name]}
 		branchCell := cell{branch, ""}
-		if i > 0 && deploys[i-1].localName() == name {
-			nameCell.style = style("ls.same")
-			if deploys[i-1].Branch == branch {
-				branchCell.style = style("ls.same")
-			}
+		if i > 0 && deploys[i-1].localName() == name && deploys[i-1].Branch == branch {
+			branchCell.style = style("ls.same")
 		}
 
 		commit := cell{d.Commit[:min(7, len(d.Commit))], ""}
 		if d.Watch {
 			commit = cell{"watch", style("ls.watch")}
 		}
+		if d.Proc {
+			commit = cell{"proc", style("ls.proc")}
+		}
 
 		status := cell{"stopped", style("ls.stopped")}
 		switch {
 		case d.Null:
 			status = cell{"null", style("ls.null")}
+		case d.Running && d.Proc && d.Stderr:
+			status = cell{"running", style("ls.erroring")}
 		case d.Running:
 			status = cell{"running", style("ls.running")}
+		case d.Proc && d.Signal != "":
+			status = cell{"killed", style("ls.failed")}
+		case d.Proc && d.Exit == 0:
+			status = cell{"exited", style("ls.exited")}
+		case d.Proc:
+			status = cell{"failed " + strconv.Itoa(d.Exit), style("ls.failed")}
 		}
 
 		up := cell{uptime(now.Sub(d.Started)), ""}
+		if d.Proc && !d.Running && !d.Ended.IsZero() {
+			up.text = uptime(d.Ended.Sub(d.Started))
+		}
 		if !d.Running || d.Null {
 			up.style = style("ls.idle")
 		}
@@ -109,6 +128,19 @@ func lsRows(deploys []Deploy, now time.Time) [][]cell {
 	return rows
 }
 
+// linkHosts makes each host in a hosts cell a clickable https link, styled
+// ls.link on top of the cell's own style.
+func linkHosts(c *cell) {
+	if c.text == "-" {
+		return
+	}
+	hosts := strings.Fields(c.text)
+	for i, h := range hosts {
+		hosts[i] = hyperlink("https://"+h, style("ls.link")+h+reset+c.style)
+	}
+	c.text = strings.Join(hosts, " ")
+}
+
 // hostsCell lists a deploy's hosts. Hosts named after the commit or branch
 // are plain; any other host, such as the bare app host, is ls.host, but the
 // cell holds one style, so it is ls.host when the bare host is among them.
@@ -123,4 +155,19 @@ func hostsCell(d Deploy) cell {
 		}
 	}
 	return hosts
+}
+
+// nameColor is the nth color of the ls.name.N palette, wrapping around.
+func nameColor(n int) string {
+	size := 0
+	for {
+		if _, ok := styles["ls.name."+strconv.Itoa(size)]; !ok {
+			break
+		}
+		size++
+	}
+	if size == 0 {
+		return ""
+	}
+	return style("ls.name." + strconv.Itoa(n%size))
 }

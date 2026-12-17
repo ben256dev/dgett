@@ -26,7 +26,7 @@ failed=()
 
 green=$'\033[32m' red=$'\033[1;31m' dim=$'\033[2m' off=$'\033[0m'
 
-strip() { sed -E 's/\x1b\[[0-9;]*m//g'; }
+strip() { sed -E 's/\x1b\[[0-9;]*m//g; s/\x1b\]8;[^\x07\x1b]*(\x07|\x1b\\)//g'; }
 
 # run CMD... runs a command with stdin from /dev/null, in a folder outside
 # any git repo, and sets OUT (raw), P (no colors) and CODE.
@@ -51,6 +51,31 @@ feed() {
 	CODE=$?
 	P=$(printf '%s' "$OUT" | strip)
 }
+
+# tv NAME prints the color of a let in dgett.tux. tm KEY [name=value]...
+# prints a dgett.tux message as dgett shows it; a name given twice is a list.
+tv() { (cd "$work" && echo "ux-variable $1" | "$D"); }
+tm() {
+	local line="ux-message $1" a v
+	shift
+	for a; do
+		v=${a#*=}
+		v=${v//\\/\\\\}
+		v=${v//\"/\\\"}
+		v=${v//$'\n'/\\n}
+		v=${v//$'\t'/\\t}
+		v=${v//$'\033'/\\x1b}
+		line+=" ${a%%=*}=\"$v\""
+	done
+	(cd "$work" && printf '%s\n' "$line" | "$D")
+}
+# says KEY [name=value]... checks the output holds that message; is checks
+# the output is exactly it; ends checks the output ends with it.
+# A key or value tm rejects stops the suite, so "! says" can't pass by typo.
+msgof() { tm "$@" || { printf '\n%sux-message %s failed%s\n' "$red" "$*" "$off" >&2; exit 1; }; }
+says() { local m; m=$(msgof "$@") || exit 1; [[ $OUT == *"$m"* ]]; }
+is() { local m; m=$(msgof "$@") || exit 1; [[ $OUT == "$m" ]]; }
+ends() { local m; m=$(msgof "$@") || exit 1; [[ $OUT == *"$m" ]]; }
 
 ok() {
 	pass=$((pass + 1))
@@ -82,7 +107,7 @@ index_of() { rows | awk -v c="$1" '$3 == c { print $1 }'; }
 
 cleanup() {
 	local targets
-	targets=$(rows | awk -v n="$T" '{ print n ":" $2 ":" $3 }')
+	targets=$(rows | awk -v n="$T" '{ print n ":" $2 ":*" }' | sort -u)
 	if [[ -n $targets ]]; then
 		(cd "$work" && "$D" rm $targets >/dev/null 2>&1)
 	fi
@@ -104,31 +129,54 @@ fi
 
 section "client"
 feed 'help\n' "$D"
-check "plumbing help" 'code 0 && has "usage: echo [COMMAND]... | dgett" && has "null <localname> <branch>"'
+check "plumbing help" 'code 0 && is plumbing.usage'
 feed 'bogus x\n' "$D"
-check "unknown plumbing command" 'code 2 && has "unknown plumbing command: bogus x" && has "echo help | dgett"'
+check "unknown plumbing command" 'code 2 && is plumbing.unknown cmd="bogus x"'
+feed 'ntfy\n' "$D"
+check "ntfy without a command" 'code 2 && is plumbing.ntfy_alone'
 feed 'null onlyname\n' "$D"
-check "null with one argument" 'code 2 && has "unknown plumbing command: null onlyname"'
+check "null with one argument" 'code 2 && is plumbing.unknown cmd="null onlyname"'
 feed 'null a b c\n' "$D"
-check "null with three arguments" 'code 2 && has "unknown plumbing command"'
+check "null with three arguments" 'code 2 && is plumbing.unknown cmd="null a b c"'
+feed 'ux-variable ls.running\n' "$D"
+check "ux-variable" 'code 0 && [[ $OUT == $'"'"'\033'"'"'\[*m ]]'
+feed 'ux-variable nope\n' "$D"
+check "ux-variable of a missing let" 'code 1 && is plumbing.no_ux_variable name=nope'
+feed 'ux-message rm.no_index n=7\n' "$D"
+check "ux-message fills in values" 'code 0 && has "#7" && lacks "{n}"'
+feed 'ux-message nope\n' "$D"
+check "ux-message of a missing message" 'code 1 && is plumbing.no_ux_message key=nope'
+feed 'ux-message rm.no_index n\n' "$D"
+check "ux-message needs name=value" 'code 1 && is plumbing.bad_ux_pair pair=n'
+feed 'ux-message rm.ambiguous arg=x n=2 targets="a b" targets=c\n' "$D"
+check "ux-message quoted values and lists" 'code 0 && has "dgett rm a b"$'"'"'\n'"'"'"dgett rm c"'
 feed '\n\n  \n' "$D"
 check "blank stdin is not plumbing" 'lacks "plumbing"'
 feed '' "$D"
 check "empty stdin is not plumbing" 'lacks "plumbing"'
 run "$D" -h
-check "help mentions plumbing" 'code 0 && has "echo help | dgett" && has "ls index"'
+check "help" 'code 0 && is usage caddy_dir=/etc/caddy/dgett caddyfile=/etc/caddy/Caddyfile global="~/.config/dgett/config.toml"'
+run "$D" config.toml
+check "global config template" 'code 0 && [[ $OUT == "$(<"$repo/templates/config.toml")" ]]'
 run "$D" rm
-check "rm with no arguments" 'code 2 && has "missing deployment identifier" && has "dgett rm <N|commit|localname:branch[:commit]>..."'
+check "rm with no arguments" 'code 2 && is rm.usage'
 run "$D" 1
-check "dgett N suggests rm" 'code 2 && has "unknown command: 1" && has "did you mean to remove by ls index?" && has "dgett rm 1"'
+check "dgett N suggests rm" 'code 2 && says unknown_command cmd=1 && says unknown_command.rm args=1'
 run "$D" 1 2 30
-check "dgett N N N suggests rm" 'code 2 && has "dgett rm 1 2 30"'
+check "dgett N N N suggests rm" 'code 2 && says unknown_command.rm args="1 2 30"'
 run "$D" 1 abc
-check "dgett N word is not an index" 'lacks "remove by ls index"'
+check "dgett N word is not an index" '! says unknown_command.rm args="1 abc"'
 run "$D" 1000
-check "4 digits is not an index" 'lacks "remove by ls index"'
+check "4 digits is not an index" '! says unknown_command.rm args=1000'
+run "$D" sh -c 'exit 3'
+check "a program in the foreground suggests &" 'code 2 && says unknown_command cmd=sh && says unknown_command.bg cmd=sh args="sh -c '"'"'exit 3'"'"'"'
+run "$D" log
+check "log without an index prints usage" 'code 2 && says log.usage'
+run "$D" log abc
+check "log needs an ls index" 'code 2 && says log.usage'
 
 section "remotes"
+template=$(cd "$repo" && sed -n '/^const configTemplate = `/,/^`/p' dgett.go | sed '1s/.*`//; $d')$'\n'
 # after the go build and go test, which read their own settings from here
 export XDG_CONFIG_HOME=$work/config
 cfg=$XDG_CONFIG_HOME/dgett/config.toml
@@ -136,52 +184,57 @@ repo_t=$work/repo
 mkdir -p "$(dirname "$cfg")" "$repo_t"
 git -C "$repo_t" init -q
 run "$D"
-check "deploy outside a repo" 'code 1 && has "dgett deploys the git repo in the current folder, and there isn'"'"'t one here" && has "dgett ls" && has "dgett -h"'
+check "deploy outside a repo" 'code 1 && is no_repo'
+echo 'notify = "ntfy.sh/x"' >"$cfg"
+run "$D" foo
+check "notify must be an http(s) URL" 'code 1 && says config.bad_notify file=$cfg url=ntfy.sh/x'
+rm "$cfg"
 check "no raw git error" 'lacks "fatal:" && lacks "exit status"'
 runin "$repo_t" "$D"
-check "deploy without .dgett" 'code 1 && has "missing .dgett" && has "example .dgett:"'
+check "deploy without .dgett" 'code 1 && says config.missing && says config.example template="$template"'
 run "$D" foo
-check "unknown command, no remotes anywhere" 'code 2 && has "unknown command: foo" && has "no remotes in $cfg" && has "remotes = { foo = \"user@host\" }"'
+check "unknown command, no remotes anywhere" 'code 2 && says unknown_command cmd=foo && says remote.unknown cmd=foo && says remote.none global=$cfg && says remote.add_global table="remotes = { foo = \"user@host\" }" global=$cfg'
 for sub in ls "rm 1" x.env -h full.dgett; do
 	run "$D" 256 $sub
-	check "dgett <new remote> $sub suggests a global remote" 'code 2 && has "unknown remote: 256" && has "remotes = { 256 = \"user@host\" }" && has "add to $cfg" && lacks "unknown command" && lacks "did you mean to deploy"'
+	check "dgett <new remote> $sub suggests a global remote" 'code 2 && says remote.unknown_args name=256 && says remote.add_global table="remotes = { 256 = \"user@host\" }" global=$cfg && ! says unknown_command cmd=256 && ! says remote.unknown cmd=256'
 done
 run "$D" 256 bogus
-check "dgett <word> <non-command> is still an unknown command" 'code 2 && has "unknown command: 256" && lacks "unknown remote"'
+check "dgett <word> <non-command> is still an unknown command" 'code 2 && says unknown_command cmd=256 && ! says remote.unknown_args name=256'
 printf 'remotes = { 256 = "ben@ssh.example", pi = "ben@pi.local" }\n' >"$cfg"
 run "$D" foo
-check "global remotes listed outside a repo" 'code 2 && has "remotes:" && has "256  ben@ssh.example" && has "pi   ben@pi.local" && has "$cfg"'
-check "add hint for the global file" 'has "remotes = { 256 = \"ben@ssh.example\", pi = \"ben@pi.local\", foo = \"user@host\" }"'
+check "global remotes listed outside a repo" 'code 2 && says remote.unknown cmd=foo && says remote.list name=256 name=pi target=ben@ssh.example target=ben@pi.local file=$cfg file=$cfg mark= mark='
+check "add hint for the global file" 'says remote.add_global table="remotes = { 256 = \"ben@ssh.example\", pi = \"ben@pi.local\", foo = \"user@host\" }" global=$cfg'
 run "$D" p
-check "close match outside a repo" 'code 2 && has "did you mean to deploy to remote pi?" && has "dgett pi"'
+check "close match outside a repo" 'code 2 && says remote.did_you_mean names=pi close=pi'
 run "$D" 25 ls
-check "close remote with a command" 'code 2 && has "unknown remote: 25" && has "did you mean remote 256?" && has "dgett 256 ls" && has "run ls on 256"'
-check "close remote lists remotes and the global add hint" 'has "remotes:" && has "remotes = { 256 = \"ben@ssh.example\", pi = \"ben@pi.local\", 25 = \"user@host\" }"'
+check "close remote with a command" 'code 2 && says remote.unknown_args name=25 && says remote.did_you_mean_args names=256 close=256 rest=ls cmd=ls'
+check "close remote lists remotes and the global add hint" 'says remote.list name=256 name=pi target=ben@ssh.example target=ben@pi.local file=$cfg file=$cfg mark= mark= && says remote.add_global table="remotes = { 256 = \"ben@ssh.example\", pi = \"ben@pi.local\", 25 = \"user@host\" }" global=$cfg'
 printf 'run = "true"\nremotes = { x = "a@b" }\n' >"$repo_t/.dgett"
 runin "$repo_t" "$D" zz
-check "global and .dgett remotes merged" 'code 2 && has "256  ben@ssh.example" && has "x    a@b" && has "$repo_t/.dgett"'
-check "add hints for both files" 'has "# add to .dgett" && has "add to $cfg"'
+check "global and .dgett remotes merged" 'code 2 && says remote.list name=256 name=pi name=x target=ben@ssh.example target=ben@pi.local target=a@b file=$cfg file=$cfg file=$repo_t/.dgett mark= mark= mark='
+check "add hints for both files" 'says remote.add_local table="remotes = { x = \"a@b\", zz = \"user@host\" }" && says remote.add_global table="remotes = { 256 = \"ben@ssh.example\", pi = \"ben@pi.local\", zz = \"user@host\" }" global=$cfg'
 runin "$repo_t" "$D" zz ls
-check "in a repo a remote command suggests only the global file" 'code 2 && has "unknown remote: zz" && lacks "add to .dgett" && has "add to $cfg"'
+check "in a repo a remote command suggests only the global file" 'code 2 && says remote.unknown_args name=zz && ! says remote.add_local table="remotes = { x = \"a@b\", zz = \"user@host\" }" && says remote.add_global table="remotes = { 256 = \"ben@ssh.example\", pi = \"ben@pi.local\", zz = \"user@host\" }" global=$cfg'
 printf 'run = "true"\nremotes = { 256 = "ben@ssh.example" }\n' >"$repo_t/.dgett"
 runin "$repo_t" "$D" zz
-check "a matching duplicate is fine" 'code 2 && [[ $(grep -c "256  ben@ssh.example" <<<"$P") == 1 ]] && lacks "conflict"'
+check "a matching duplicate is listed once" 'code 2 && says remote.list name=256 name=pi target=ben@ssh.example target=ben@pi.local file=$cfg file=$cfg mark= mark='
 printf 'run = "true"\nremotes = { 256 = "ben@old.example" }\n' >"$repo_t/.dgett"
 runin "$repo_t" "$D" 256 ls
-check "conflict refuses" 'code 1 && has "remote 256 is ben@ssh.example in $cfg" && has "but ben@old.example in $repo_t/.dgett"'
-check "conflict says they must match" 'has "they must match:" && has "remotes = { 256 = \"ben@old.example\" }   # in $cfg" && has "remotes = { 256 = \"ben@ssh.example\" }   # in $repo_t/.dgett"'
+conflict() { is remote.conflict name=256 global_target=ben@ssh.example global_file=$cfg global_entry="remotes = { 256 = \"ben@ssh.example\" }" local_target=ben@old.example local_file=$repo_t/.dgett local_entry="remotes = { 256 = \"ben@old.example\" }"; }
+check "conflict refuses" 'code 1 && conflict'
 runin "$repo_t" "$D" 256
-check "conflict refuses a deploy too" 'code 1 && has "they must match:"'
+check "conflict refuses a deploy too" 'code 1 && conflict'
 runin "$repo_t" "$D" 256 NOT_AN_APP.env --copy
-check "conflict refuses an env copy" 'code 1 && has "they must match:"'
+check "conflict refuses an env copy" 'code 1 && conflict'
 runin "$repo_t" "$D" zz
-check "conflict listed with both files" 'code 2 && [[ $(grep -c "conflict" <<<"$P") == 2 ]]'
+conflicted=$(msgof remote.list.conflict)
+check "conflict listed with both files" 'code 2 && says remote.list name=256 name=256 name=pi target=ben@ssh.example target=ben@old.example target=ben@pi.local file=$cfg file=$repo_t/.dgett file=$cfg mark="$conflicted" mark="$conflicted" mark='
 runin "$repo_t" "$D" pi NOT_AN_APP.env --copy
-check "other remotes still work with a conflict present" 'lacks "they must match"'
+check "other remotes still work with a conflict present" '! conflict'
 rm "$repo_t/.dgett"
 printf 'bogus = 1\n' >"$cfg"
 run "$D" zz
-check "unknown key in the global config" 'code 1 && has "$cfg: unknown key \"bogus\""'
+check "unknown key in the global config" 'code 1 && is config.unknown_key file=$cfg key=bogus'
 printf 'remotes = [\n' >"$cfg"
 run "$D" zz
 check "broken global config" 'code 1 && has "$cfg:" && has "line 1"'
@@ -189,7 +242,7 @@ run "$D" -h
 check "a broken global config only fails remote lookups" 'code 0'
 printf 'remotes = { ls = "a@b" }\n' >"$cfg"
 run "$D" zz
-check "reserved remote name in the global config" 'code 1 && has "bad remote name \"ls\""'
+check "reserved remote name in the global config" 'code 1 && is config.bad_remote_name file=$cfg name=ls'
 printf 'run = "true"\nremotes = { 256 = "a@b" }\n' >"$repo_t/.dgett"
 printf 'run = [\n' >>"$repo_t/.dgett"
 rm "$cfg"
@@ -200,13 +253,13 @@ check "ls works outside a repo" 'lacks "git repo" && lacks "fatal:"'
 printf 'remotes = { 256 = "user@host" }\n' >"$cfg"
 for sub in ls NOT_AN_APP.env; do
 	run "$D" 256 $sub
-	check "placeholder target refused ($sub)" 'code 1 && has "remote 256 in $cfg is still the placeholder user@host:" && has "      1 | remotes = { 256 = \"user@host\" }" && has "^^^^^^^^^^^" && lacks "ssh:"'
+	check "placeholder target refused ($sub)" 'code 1 && says remote.placeholder name=256 file=$cfg target=user@host && has "      1 | remotes = { 256 = \"user@host\" }" && has "^^^^^^^^^^^" && lacks "ssh:"'
 done
 run "$D" 256
-check "placeholder target refused (deploy)" 'code 1 && has "still the placeholder"'
+check "placeholder target refused (deploy)" 'code 1 && says remote.placeholder name=256 file=$cfg target=user@host'
 printf '# remotes\nremotes = { pi = "ben@pi.local", 256 = "ben@nowhere.invalid" }\n' >"$cfg"
 run timeout 20 "$D" 256 ls
-check "unreachable remote points at the config" 'code 255 && has "ssh:" && has "could not reach remote 256, check its target in $cfg:" && has "      2 | remotes = { pi = \"ben@pi.local\", 256 = \"ben@nowhere.invalid\" }" && has "^^^^^^^^^^^^^^^^^^^^^"'
+check "unreachable remote points at the config" 'code 255 && has "ssh:" && says remote.unreachable name=256 file=$cfg && has "      2 | remotes = { pi = \"ben@pi.local\", 256 = \"ben@nowhere.invalid\" }" && has "^^^^^^^^^^^^^^^^^^^^^"'
 rm -rf "$repo_t" "$cfg"
 
 if [[ $tier == small ]]; then
@@ -245,41 +298,37 @@ run "$D" ls
 nullrows=$(printf '%s' "$P" | fields | awk -F'\t' -v n="$T" '$2 == n { print $5, $7, $8, $9 }' | sort -u)
 check "null rows: status null, no pid, env and hosts" '[[ $nullrows == "null - - -" ]]'
 check "ls title is the hostname" '[[ $(head -n1 <<<"$P") == ┌─*" $(hostname) "*─┐ ]]'
-check "ls headers" '[[ $(sed -n 2p <<<"$P" | fields) == "#	name	branch	commit	status	uptime	pid	env	hosts" ]]'
+check "ls headers" '[[ $(sed -n 2p <<<"$P" | fields) == "id	name	branch	commit	status	uptime	pid	env	host" ]]'
 check "ls box corners" '[[ $(sed -n 3p <<<"$P") == ├*┤ && $(grep -m1 "^└" <<<"$P") == └*┘ ]]'
 check "ls lines all the same width" '[[ $(grep "^[┌│├└]" <<<"$P" | while IFS= read -r l; do echo ${#l}; done | sort -u | wc -l) == 1 ]]'
-check "null rows styled dark gray" 'raw $'"'"'\033[38;5;238mnull\033[0m'"'"''
+check "null rows styled ls.null" 'raw "$(tv ls.null)null"'
 feed "null $T main\nbogus\n" "$D"
 check "a bad line deploys nothing" 'code 2 && [[ $(count) == 4 ]]'
 feed "null a:b main\n" "$D"
-check "invalid null name" 'code 1 && has "invalid null deploy"'
+check "invalid null name" 'code 1 && is plumbing.bad_null app=a:b branch=main'
 feed "null $T 'x*'\n" "$D"
-check "invalid null branch" 'code 1 && has "invalid null deploy"'
+check "invalid null branch" 'code 1 && is plumbing.bad_null app=$T branch="'"'"'x*'"'"'"'
 
 section "rm by name"
 mapfile -t main < <(commits main)
 feat=$(commits feat)
 run "$D" rm "$T:main"
-check "ambiguous branch header" 'code 1 && has "specify a commit for $T:main, it matches 3 deployments"'
-check "ambiguous branch lists commits" 'has "dgett rm $T:main:${main[0]}" && has "dgett rm $T:main:${main[2]}"'
-check "ambiguous branch offers *" 'has "dgett rm '"'"'$T:main:*'"'"'"'
-check "ambiguous branch has no comments" 'lacks "#"'
-check "ambiguous branch is gold" 'raw $'"'"'\033[38;5;136mdgett rm '"'"''
+check "ambiguous branch asks for a commit" 'code 1 && is rm.pick_commit arg=$T:main n=3 targets=$T:main:${main[0]} targets=$T:main:${main[1]} targets=$T:main:${main[2]} all="'"'"'$T:main:*'"'"'"'
 check "ambiguous branch removes nothing" '[[ $(count) == 4 ]]'
 run "$D" rm "$T"
-check "localname alone asks for a branch" 'code 1 && has "specify a branch for $T" && has "dgett rm $T:main" && has "dgett rm $T:feat"'
+check "localname alone asks for a branch" 'code 1 && is rm.pick_branch name=$T targets=$T:main targets=$T:feat'
 run "$D" rm "$T:nope"
-check "unknown branch" 'code 1 && has "no deployment matches $T:nope" && has "dgett rm $T:main"'
+check "unknown branch" 'code 1 && is rm.no_match arg=$T:nope targets=$T:main targets=$T:feat'
 run "$D" rm "$T:main:zzzz"
-check "unknown commit on a branch" 'code 1 && has "no deployment matches $T:main:zzzz" && has "dgett rm $T:main:${main[1]}"'
+check "unknown commit on a branch" 'code 1 && is rm.no_match arg=$T:main:zzzz targets=$T:main:${main[0]} targets=$T:main:${main[1]} targets=$T:main:${main[2]}'
 run "$D" rm zzzzzzz
-check "unknown commit" 'code 1 && has "no deployment matches zzzzzzz" && has "dgett ls"'
+check "unknown commit" 'code 1 && is rm.no_match.none arg=zzzzzzz'
 run "$D" rm "$T:feat"
-check "single deploy on a branch" 'code 0 && has "removed $T:feat:$feat" && [[ $(count) == 3 ]]'
+check "single deploy on a branch" 'code 0 && is rm.removed target=$T:feat:$feat && [[ $(count) == 3 ]]'
 run "$D" rm "$T:main:${main[0]:0:5}"
-check "branch and commit prefix" 'code 0 && has "removed $T:main:${main[0]}" && [[ $(count) == 2 ]]'
+check "branch and commit prefix" 'code 0 && is rm.removed target=$T:main:${main[0]} && [[ $(count) == 2 ]]'
 run "$D" rm "${main[1]}"
-check "bare commit" 'code 0 && has "removed $T:main:${main[1]}" && [[ $(count) == 1 ]]'
+check "bare commit" 'code 0 && is rm.removed target=$T:main:${main[1]} && [[ $(count) == 1 ]]'
 feed "null $T main\nnull $T main\nnull $T main\n" "$D"
 run "$D" rm "$T:main:*"
 check "branch wildcard" 'code 0 && [[ $(grep -c "^removed $T:main:" <<<"$P") == 4 && $(count) == 0 ]]'
@@ -289,11 +338,11 @@ feed "null $T main\nnull $T main\nnull $T main\nnull $T feat\n" "$D"
 mapfile -t main < <(commits main)
 feat=$(commits feat)
 run "$D" rm "$T:main:${main[0]}" "$T:feat"
-check "several explicit, no confirmation" 'code 0 && has "removed $T:main:${main[0]}" && has "removed $T:feat:$feat" && [[ $(count) == 2 ]]'
+check "several explicit, no confirmation" 'code 0 && says rm.removed target=$T:main:${main[0]} && says rm.removed target=$T:feat:$feat && [[ $(count) == 2 ]]'
 run "$D" rm "$T:main:${main[1]}" "$T:main:zzzz"
-check "one bad argument removes nothing" 'code 1 && has "no deployment matches $T:main:zzzz" && [[ $(count) == 2 ]]'
+check "one bad argument removes nothing" 'code 1 && is rm.no_match arg=$T:main:zzzz targets=$T:main:${main[1]} targets=$T:main:${main[2]} && [[ $(count) == 2 ]]'
 run "$D" rm "$T:main:${main[1]}" "$T:main"
-check "one ambiguous argument removes nothing" 'code 1 && has "specify a commit for $T:main" && [[ $(count) == 2 ]]'
+check "one ambiguous argument removes nothing" 'code 1 && is rm.pick_commit arg=$T:main n=2 targets=$T:main:${main[1]} targets=$T:main:${main[2]} all="'"'"'$T:main:*'"'"'" && [[ $(count) == 2 ]]'
 run "$D" rm "$T:main:${main[1]}" "$T:main:${main[1]}"
 check "duplicates removed once" 'code 0 && [[ $(grep -c "^removed" <<<"$P") == 1 && $(count) == 1 ]]'
 run "$D" rm "$T:main:${main[2]}" "${main[2]}"
@@ -306,40 +355,39 @@ a=$(index_of "${main[0]}")
 b=$(index_of "${main[1]}")
 c=$(index_of "${main[2]}")
 run "$D" rm "$a"
-check "rm N asks" 'code 1 && has "are you sure you want to delete $T:main:${main[0]}?" && [[ $(rows | grep -c .) == 3 ]]'
-check "rm N confirm hint" 'has "run again to confirm:"$'"'"'\n'"'"'"dgett rm $a" && lacks "#"'
-check "rm N confirm hint is gold" 'raw $'"'"'\033[38;5;136mrun again to confirm:'"'"''
+check "rm N asks" 'code 1 && raw "$(tm rm.confirm_index target=$T:main:${main[0]} n=$a)" && [[ $(rows | grep -c .) == 3 ]]'
 mapfile -t main < <(commits main)
 a=$(index_of "${main[0]}")
 b=$(index_of "${main[1]}")
 c=$(index_of "${main[2]}")
 run "$D" rm "$a"
 run "$D" rm "$a"
-check "rm N twice removes" 'code 0 && has "removed $T:main:${main[0]}"'
+check "rm N twice removes" 'code 0 && is rm.removed target=$T:main:${main[0]}'
 run "$D" rm "$a"
-check "removed since the last ls" 'code 1 && has "deployment #$a was removed since the last dgett ls" && has "dgett ls"'
+check "removed since the last ls" 'code 1 && raw "$(tm rm.index_gone n=$a)"'
 run "$D" rm "$b"
 run "$D" rm 999
-check "rm N out of range" 'code 1 && has "no deployment #999"'
-check "out of range cancels the pending rm" 'last "cancelled pending dgett rm $b"'
+check "rm N out of range" 'code 1 && raw "$(tm rm.no_index n=999)"'
+check "out of range cancels the pending rm" 'ends rm.cancelled cmd="dgett rm $b"'
 run "$D" rm "$b"
-check "after a cancel rm N asks again" 'code 1 && has "are you sure"'
+check "after a cancel rm N asks again" 'code 1 && is rm.confirm_index target=$T:main:${main[1]} n=$b'
 run "$D" rm "$c"
-check "another index cancels" 'code 1 && has "are you sure" && last "cancelled pending dgett rm $b"'
-check "cancel notice is bright yellow" 'raw $'"'"'\033[93mcancelled pending dgett rm '"'"''
+check "another index cancels" 'code 1 && says rm.confirm_index target=$T:main:${main[2]} n=$c && ends rm.cancelled cmd="dgett rm $b"'
+tv yellow >/dev/null
+tm rm.no_index n=1 >/dev/null
 run "$D" -h
-check "-h cancels" 'last "cancelled pending dgett rm $c"'
+check "ux plumbing doesn't cancel, -h does" 'ends rm.cancelled cmd="dgett rm $c"'
 run "$D" rm "$c"
 run "$D" 1 2
-check "a typo cancels" 'last "cancelled pending dgett rm $c"'
+check "a typo cancels" 'ends rm.cancelled cmd="dgett rm $c"'
 run "$D" rm "$c"
 feed "help\n" "$D"
-check "plumbing cancels" 'last "cancelled pending dgett rm $c"'
+check "plumbing cancels" 'ends rm.cancelled cmd="dgett rm $c"'
 run "$D" rm "$c"
 run "$D" rm zzzzzzz
-check "a failed rm cancels" 'last "cancelled pending dgett rm $c"'
+check "a failed rm cancels" 'ends rm.cancelled cmd="dgett rm $c"'
 run "$D" -h
-check "nothing pending, no notice" 'lacks "cancelled pending"'
+check "nothing pending, no notice" 'is usage caddy_dir=/etc/caddy/dgett caddyfile=/etc/caddy/Caddyfile global=$cfg'
 run "$D" rm "$c"
 (cd "$work" && "$D" ls >/dev/null 2>&1)
 mapfile -t main < <(commits main)
@@ -347,7 +395,7 @@ b=$(index_of "${main[0]}")
 c=$(index_of "${main[1]}")
 run "$D" rm "$b"
 run "$D" rm "$b"
-check "ls in between cancels, then twice confirms" 'code 0 && has "removed $T:main:${main[0]}"'
+check "ls in between cancels, then twice confirms" 'code 0 && is rm.removed target=$T:main:${main[0]}'
 run "$D" rm "$T:main:*"
 check "rm N section leaves nothing" '[[ $(count) == 0 ]]'
 
@@ -360,19 +408,18 @@ y=$(index_of "${main[1]}")
 z=$(index_of "$feat")
 before=$(count)
 run "$D" rm "$x" "$y"
-check "several indexes ask" 'code 1 && has "are you sure you want to delete $T:main:${main[0]}, $T:main:${main[1]}?"'
-check "several indexes translate" 'has "run to confirm:"$'"'"'\n'"'"'"dgett rm $T:main:${main[0]} $T:main:${main[1]}"'
+check "several indexes ask with their names" 'code 1 && is rm.confirm names="$T:main:${main[0]}, $T:main:${main[1]}" args="$T:main:${main[0]} $T:main:${main[1]}"'
 check "several indexes remove nothing" '[[ $(count) == $before ]]'
 x=$(index_of "${main[0]}")
 z=$(index_of "$feat")
 run "$D" rm "$x" "$T:feat"
-check "index mixed with a name" 'code 1 && has "dgett rm $T:main:${main[0]} $T:feat"'
+check "index mixed with a name" 'code 1 && is rm.confirm names="$T:main:${main[0]}, $T:feat" args="$T:main:${main[0]} $T:feat"'
 run "$D" rm "$x" zzzzzzz
-check "index mixed with a bad name" 'code 1 && has "no deployment matches zzzzzzz" && lacks "are you sure"'
+check "index mixed with a bad name" 'code 1 && is rm.no_match.none arg=zzzzzzz'
 run "$D" rm "$x" 999
-check "several indexes, one out of range" 'code 1 && has "no deployment #999" && lacks "are you sure"'
+check "several indexes, one out of range" 'code 1 && is rm.no_index n=999'
 run "$D" rm "$x" "$x"
-check "the same index twice still asks" 'code 1 && has "are you sure"'
+check "the same index twice still asks" 'code 1 && is rm.confirm names="$T:main:${main[0]}, $T:main:${main[0]}" args="$T:main:${main[0]} $T:main:${main[0]}"'
 x=$(index_of "${main[0]}")
 y=$(index_of "${main[1]}")
 run "$D" rm "$x" "$y"
@@ -381,6 +428,82 @@ run bash -c "cd '$work' && ${suggested/dgett/$D}"
 check "the suggested command removes them" 'code 0 && [[ $(grep -c "^removed" <<<"$P") == 2 ]]'
 run "$D" rm "$T:feat"
 check "rm N N section leaves nothing" '[[ $(count) == 0 ]]'
+
+section "background commands"
+# bg CMD... runs "dgett $T CMD... &" from an interactive shell on a pty, so
+# job control puts dgett in a background process group. $T execs CMD, so
+# the row's name is $T.
+mkdir -p "$work/bin"
+printf '#!/bin/sh\nexec "$@"\n' >"$work/bin/$T"
+chmod +x "$work/bin/$T"
+# bg_ntfy is bg with "echo ntfy |" in front.
+bg() {
+	local q
+	printf -v q '%q ' "$D" "$work/bin/$T" "$@"
+	OUT=$(cd "$work" && script -qec "bash --norc -ic 'cd $work; ${pipe-}$q & wait'" /dev/null 2>&1 </dev/null)
+	CODE=$?
+	P=$(printf '%s' "$OUT" | strip)
+}
+bg_ntfy() { pipe="echo ntfy | " bg "$@"; }
+# procs prints "index status pid" for the suite's background commands.
+procs() { (cd "$work" && "$D" ls 2>/dev/null) | strip | fields | awk -F'\t' -v n="$T" '$2 == n && $4 == "proc" { print $1 "\t" $5 "\t" $7 }'; }
+# until_status STATUS waits up to 5s for a row with STATUS.
+until_status() { for _ in $(seq 50); do procs | grep -q "	$1	" && return 0; sleep 0.1; done; return 1; }
+bg sh -c 'echo hi; exit 3'
+check "& prints nothing" 'lacks "started" && lacks "$T"'
+check "failed exit shows in ls" 'until_status "failed 3"'
+run "$D" log "$(procs | awk -F'\t' '$2 == "failed 3" { print $1 }')"
+check "log prints a finished command's output" 'code 0 && has "hi"'
+bg sh -c 'sleep 1; echo late'
+until_status running
+run "$D" log "$(procs | awk -F'\t' '$2 == "running" { print $1 }')"
+check "log follows a running command until it ends" 'code 0 && has "late"'
+run "$D" log 999
+check "log of a missing index" 'code 1 && says rm.no_index n=999'
+bg true
+check "exit 0 shows as exited" 'until_status exited'
+bg sleep 30
+# A listener stands in for ntfy, appending each POST body to $posts.
+posts=$work/posts
+python3 -c '
+import http.server, sys
+class H(http.server.BaseHTTPRequestHandler):
+    def do_POST(s):
+        body = s.rfile.read(int(s.headers["Content-Length"]))
+        open(sys.argv[1], "ab").write(body + b"\n")
+        s.send_response(200); s.end_headers()
+    def log_message(*a): pass
+srv = http.server.HTTPServer(("127.0.0.1", 0), H)
+open(sys.argv[1] + ".port", "w").write(str(srv.server_port))
+srv.serve_forever()' "$posts" &
+listener=$!
+for _ in $(seq 50); do [[ -s $posts.port ]] && break; sleep 0.1; done
+bg_ntfy true
+check "ntfy without a notify URL" 'has "ntfy needs a notify URL in $cfg"'
+cp "$cfg" "$cfg.bak" 2>/dev/null
+echo "notify = \"http://127.0.0.1:$(<"$posts.port")\"" >>"$cfg"
+bg sh -c 'exit 5'
+until_status "failed 5"
+sleep 0.5
+check "no notify without ntfy" '[[ ! -s $posts ]]'
+bg_ntfy sh -c 'exit 4'
+for _ in $(seq 50); do [[ -s $posts ]] && break; sleep 0.1; done
+check "echo ntfy POSTs how a command ended" '[[ $(<"$posts") == "$T exited 4 on $(hostname)" ]]'
+kill "$listener"
+if [[ -f $cfg.bak ]]; then mv "$cfg.bak" "$cfg"; else rm "$cfg"; fi
+check "a long command is running" 'until_status running'
+bg sh -c 'echo oops >&2; sleep 30'
+erroring=$(tv ls.erroring)
+for _ in $(seq 50); do (cd "$work" && "$D" ls 2>/dev/null) | grep -qF "${erroring}running" && break; sleep 0.1; done
+run "$D" ls
+check "a running command that wrote to stderr is ls.erroring" 'raw "${erroring}running"'
+pid=$(procs | awk -F'\t' '$2 == "running" { print $3 }' | head -n1)
+run "$D" rm "$T:$(basename "$work"):*"
+check "rm removes them all" 'code 0 && [[ $(grep -c "^removed" <<<"$P") == 7 ]] && [[ -z $(procs) ]]'
+check "rm kills a running command" '[[ -n $pid ]] && ! kill -0 "$pid" 2>/dev/null'
+OUT=$(cd "$work" && script -qec "bash --norc -ic 'cd $work; $D nonexistent-zzz & wait \$!; echo code=\$?'" /dev/null 2>&1 </dev/null)
+P=$(printf '%s' "$OUT" | strip)
+check "a missing program is refused before the daemon" 'says run.not_found cmd=nonexistent-zzz && has "code=127" && lacks "started"'
 
 if [[ $tier == large ]]; then
 	section "large"
@@ -397,9 +520,9 @@ if [[ $tier == large ]]; then
 	bc=${big#* }
 	run "$D" rm "$bi"
 	run "$D" rm "$bi"
-	check "3-digit index removes" 'code 0 && has "removed $T:big:$bc"'
+	check "3-digit index removes" 'code 0 && is rm.removed target=$T:big:$bc'
 	run "$D" 1000
-	check "4-digit number is not an index" 'lacks "remove by ls index"'
+	check "4-digit number is not an index" '! says unknown_command.rm args=1000'
 
 	for ((k = 0; k < 10; k++)); do
 		(cd "$work" && for ((j = 0; j < 10; j++)); do echo "null $T par"; done | "$D" >/dev/null 2>&1) &

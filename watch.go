@@ -8,11 +8,9 @@ import (
 	"net"
 	"os"
 	"os/exec"
-	"os/user"
 	"path"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -39,7 +37,7 @@ type watcher struct {
 	branch   string
 	config   string
 	cfg      Config
-	app      string
+	envName  string
 	url      string
 	uid      int
 	cred     *syscall.Credential
@@ -148,7 +146,7 @@ func (w *watcher) sig() string {
 		}
 	}
 	w.hashes = seen
-	if fi, err := os.Stat(filepath.Join(envDir, w.app+".env")); err == nil {
+	if fi, err := os.Stat(filepath.Join(envDir, w.envName+".env")); err == nil {
 		fmt.Fprintf(h, "env %d %d\n", fi.Size(), fi.ModTime().UnixNano())
 	}
 	return hex.EncodeToString(h.Sum(nil))
@@ -235,7 +233,7 @@ func (w *watcher) launch(id, envFile string) (*gen, int64, error) {
 	}
 	logStart, _ := logf.Seek(0, 2)
 
-	if _, _, err := appDirs(w.app); err != nil {
+	if _, _, err := appDirs(w.envName); err != nil {
 		logf.Close()
 		return nil, 0, err
 	}
@@ -282,20 +280,12 @@ func (w *watcher) drain(g *gen) {
 	mu.Unlock()
 }
 
-func newWatcher(req Request, cfg Config, uid int, app, url, id string) (*watcher, error) {
-	u, err := user.LookupId(strconv.Itoa(uid))
+func newWatcher(req Request, cfg Config, uid int, env, url, id string) (*watcher, error) {
+	cred, u, err := userCred(uid)
 	if err != nil {
 		return nil, err
 	}
-	gid, _ := strconv.Atoi(u.Gid)
-	var groups []uint32
-	if ids, err := u.GroupIds(); err == nil {
-		for _, g := range ids {
-			if n, err := strconv.Atoi(g); err == nil {
-				groups = append(groups, uint32(n))
-			}
-		}
-	}
+	gid := int(cred.Gid)
 	if fi, err := os.Stat(req.Path); err != nil || !fi.IsDir() {
 		return nil, msgErr("watch.no_worktree", "path", req.Path)
 	}
@@ -332,20 +322,20 @@ func newWatcher(req Request, cfg Config, uid int, app, url, id string) (*watcher
 	}
 
 	return &watcher{
-		path:   req.Path,
-		branch: req.Branch,
-		config: req.Config,
-		cfg:    cfg,
-		app:    app,
-		url:    url,
-		uid:    uid,
-		cred:   &syscall.Credential{Uid: uint32(uid), Gid: uint32(gid), Groups: groups},
-		home:   u.HomeDir,
-		name:   u.Username,
-		data:   data,
-		cache:  cache,
-		report: filepath.Join(sockDir, "report"),
-		quit:   make(chan struct{}),
+		path:    req.Path,
+		branch:  req.Branch,
+		config:  req.Config,
+		cfg:     cfg,
+		envName: env,
+		url:     url,
+		uid:     uid,
+		cred:    cred,
+		home:    u.HomeDir,
+		name:    u.Username,
+		data:    data,
+		cache:   cache,
+		report:  filepath.Join(sockDir, "report"),
+		quit:    make(chan struct{}),
 	}, nil
 }
 
@@ -387,7 +377,7 @@ func watchDeploy(req Request, cfg Config, uid int) Response {
 		stop(id)
 	}
 
-	w, err := newWatcher(req, cfg, uid, p.app, "https://"+p.hosts[0], id)
+	w, err := newWatcher(req, cfg, uid, p.env, "https://"+p.hosts[0], id)
 	if err != nil {
 		return Response{Error: msg("watch.error", "err", err)}
 	}
@@ -397,7 +387,7 @@ func watchDeploy(req Request, cfg Config, uid int) Response {
 	}
 	w.last = w.sig()
 
-	envFile := filepath.Join(envDir, p.app+".env")
+	envFile := filepath.Join(envDir, p.env+".env")
 	g, logStart, err := w.launch(id, envFile)
 	if err != nil {
 		unroute(id)
@@ -405,6 +395,7 @@ func watchDeploy(req Request, cfg Config, uid int) Response {
 	}
 	d := &Deploy{
 		Commit:  id,
+		App:     p.app,
 		PID:     g.pid,
 		Started: time.Now(),
 		Watch:   true,
@@ -423,13 +414,13 @@ func watchDeploy(req Request, cfg Config, uid int) Response {
 		tail := logTail(id, logStart, 20)
 		unroute(id)
 		stop(id)
-		if r, ok := readReport(w.report, p.app); ok && len(r.MissingEnv) > 0 {
+		if r, ok := readReport(w.report, p.env); ok && len(r.MissingEnv) > 0 {
 			r.EnvFile = d.EnvFile
-			return missingEnvError(r, p.app)
+			return missingEnvError(r, p.env)
 		}
 		return Response{Error: msg("deploy.start_failed_log", "err", err, "log", tail)}
 	}
-	readReport(w.report, p.app)
+	readReport(w.report, p.env)
 
 	urls, err := applyRoutes(d, p, savedDeployment{ID: id, Req: req, UID: uid})
 	if err != nil {
@@ -557,14 +548,14 @@ func (w *watcher) swap(d *Deploy) bool {
 		killGroup(g.pid, g.done)
 		os.Remove(g.sock)
 		text := msg("deploy.start_failed_log", "err", err, "log", tail)
-		if r, ok := readReport(w.report, w.app); ok && len(r.MissingEnv) > 0 {
+		if r, ok := readReport(w.report, w.envName); ok && len(r.MissingEnv) > 0 {
 			text = msg("watch.missing_env", "file", d.EnvFile, "keys", strings.Join(r.MissingEnv, ", "))
 		}
 		w.logf(id, "%s, keeping previous version", text)
 		w.hub.send("builderror", text)
 		return false
 	}
-	readReport(w.report, w.app)
+	readReport(w.report, w.envName)
 
 	opMu.Lock()
 	if w.closed() {

@@ -135,12 +135,25 @@ func msg(key string, kv ...any) string {
 			}
 		}
 		if n < 0 {
-			out = append(out, renderLine(line, vars, 0))
+			out = append(out, renderLine(line, vars, 0, nil))
 			continue
 		}
-		for i := 0; i < n; i++ {
-			out = append(out, renderLine(line, vars, i))
+		// Each list is padded to its longest value, so the lines it repeats
+		// line up in columns.
+		pad := map[string]int{}
+		for _, m := range varRegexp.FindAllStringSubmatch(line, -1) {
+			if list, ok := vars[m[1]].([]string); ok {
+				for _, v := range list[:n] {
+					pad[m[1]] = max(pad[m[1]], width(v))
+				}
+			}
 		}
+		for i := 0; i < n; i++ {
+			out = append(out, renderLine(line, vars, i, pad))
+		}
+	}
+	for i := range out {
+		out[i] = trailingSpace.ReplaceAllString(out[i], "$1")
 	}
 	for len(out) > 0 && strings.TrimSpace(out[len(out)-1]) == "" {
 		out = out[:len(out)-1]
@@ -148,15 +161,21 @@ func msg(key string, kv ...any) string {
 	return strings.ReplaceAll(strings.Join(out, "\n"), reset+"\n"+style("hint"), "\n")
 }
 
-func renderLine(line string, vars map[string]any, i int) string {
+// trailingSpace is spaces at the end of a line, before any closing escapes.
+var trailingSpace = regexp.MustCompile(` +((?:\033\[[0-9;]*m)*)$`)
+
+// renderLine fills in one line of a message, taking item i of each list,
+// padded to pad[name] columns.
+func renderLine(line string, vars map[string]any, i int, pad map[string]int) string {
 	sub := func(s string) string {
 		return varRegexp.ReplaceAllStringFunc(s, func(m string) string {
-			v, ok := vars[m[1:len(m)-1]]
+			name := m[1 : len(m)-1]
+			v, ok := vars[name]
 			if !ok {
 				return m
 			}
 			if list, ok := v.([]string); ok {
-				return list[i]
+				return list[i] + strings.Repeat(" ", pad[name]-width(list[i]))
 			}
 			return fmt.Sprint(v)
 		})

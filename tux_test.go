@@ -147,3 +147,14 @@ func TestSGR(t *testing.T) {
 		t.Errorf("let line parsed as %q", m)
 	}
 }
+
+func TestListColumns(t *testing.T) {
+	tux["test.cols"] = "  {a}  <red>{b}</red>  {c}"
+	defer delete(tux, "test.cols")
+	got := msg("test.cols", "a", []string{"x", "long"}, "b", []string{"bbb", "b"}, "c", []string{"", "end"})
+	want := "  x     " + style("red") + "bbb" + reset + "\n" +
+		"  long  " + style("red") + "b  " + reset + "  end"
+	if got != want {
+		t.Errorf("got:\n%q\nwant:\n%q", got, want)
+	}
+}

@@ -130,31 +130,31 @@ func TestLsRows(t *testing.T) {
 		text, style string
 	}{
 		{0, 0, "0", style("ls.index")},
-		{0, 1, "ben", style("ls.name")},
+		{0, 1, "ben", style("ls.name.0")},
 		{0, 3, "watch", style("ls.watch")},
 		{0, 4, "running", style("ls.running")},
 		{0, 5, "3h", ""},
 		{0, 6, "11", ""},
 		{0, 7, "ok", style("ls.env.ok")},
 		{0, 8, "dev.ben.localhost", ""},
-		{1, 1, "c3", style("ls.name")},
+		{1, 1, "c3", style("ls.name.1")},
 		{1, 2, "main", ""},
 		{1, 3, "bbbbbbb", ""},
 		{1, 5, "1m", ""},
 		{1, 7, "empty", style("ls.env.empty")},
 		{1, 8, "bbbbbbb.c3.localhost", ""},
-		{2, 1, "c3", style("ls.same")},
+		{2, 1, "c3", style("ls.name.1")},
 		{2, 2, "main", style("ls.same")},
 		{2, 7, "missing", style("ls.env.missing")},
 		{2, 8, "c3.localhost", style("ls.host")},
-		{3, 1, "c3", style("ls.same")},
+		{3, 1, "c3", style("ls.name.1")},
 		{3, 2, "feat", ""},
 		{3, 4, "stopped", style("ls.stopped")},
 		{3, 5, "2d", style("ls.idle")},
 		{3, 7, "-", style("ls.none")},
 		{3, 8, "-", style("ls.none")},
 		{4, 0, "-", style("ls.none")},
-		{4, 1, "foo", style("ls.name")},
+		{4, 1, "foo", style("ls.name.2")},
 		{4, 4, "null", style("ls.null")},
 		{4, 5, "0s", style("ls.idle")},
 		{4, 6, "-", style("ls.none")},
@@ -169,5 +169,20 @@ func TestLsRows(t *testing.T) {
 		if len(r) != len(lsHeaders) {
 			t.Fatalf("row has %d cells, want %d", len(r), len(lsHeaders))
 		}
+	}
+}
+
+func TestLinkedHostsKeepAlignment(t *testing.T) {
+	c := cell{"a.localhost b.localhost", style("ls.host")}
+	linkHosts(&c)
+	if !strings.Contains(c.text, "\033]8;;https://a.localhost\033\\"+style("ls.link")+"a.localhost"+reset+style("ls.host")+"\033]8;;\033\\") {
+		t.Fatalf("host not linked: %q", c.text)
+	}
+	if got := width(c.text); got != len("a.localhost b.localhost") {
+		t.Errorf("width = %d, want %d", got, len("a.localhost b.localhost"))
+	}
+	dash := cell{"-", ""}
+	if linkHosts(&dash); dash.text != "-" {
+		t.Errorf("dash linked: %q", dash.text)
 	}
 }

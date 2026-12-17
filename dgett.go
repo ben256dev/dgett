@@ -28,7 +28,7 @@ import (
 	_ "time"
 )
 
-//go:embed templates/*.dgett
+//go:embed templates/*.dgett templates/config.toml
 var templates embed.FS
 
 const sockPath = "/run/dgett/dgett.sock"
@@ -75,13 +75,22 @@ type Deploy struct {
 	// EnvState is "ok", "empty" or "missing" for the env file.
 	EnvState string `json:"env_state,omitempty"`
 	Null     bool   `json:"null,omitempty"`
-	done     chan struct{}
-	w        *watcher
-	ln       net.Listener
+	// Proc is a command run with "dgett <cmd>... &"; Exit, Signal and
+	// Ended are set once it finishes.
+	Proc   bool      `json:"proc,omitempty"`
+	Cmd    string    `json:"cmd,omitempty"`
+	Exit   int       `json:"exit,omitempty"`
+	Signal string    `json:"signal,omitempty"`
+	Ended  time.Time `json:"ended,omitempty"`
+	// Stderr is set once a Proc writes to stderr.
+	Stderr bool `json:"stderr,omitempty"`
+	done   chan struct{}
+	w      *watcher
+	ln     net.Listener
 }
 
 func (d Deploy) localName() string {
-	if d.Null {
+	if d.App != "" {
 		return d.App
 	}
 	if d.EnvFile == "" {
@@ -103,6 +112,12 @@ type Request struct {
 	Env    string `json:"env,omitempty"`
 	Index  bool   `json:"index,omitempty"`
 	Pos    int    `json:"pos"`
+	// Args, Dir and Environ are the command a "run" request starts.
+	Args    []string `json:"args,omitempty"`
+	Dir     string   `json:"dir,omitempty"`
+	Environ []string `json:"environ,omitempty"`
+	// Notify is the global config's notify URL for a "run" request.
+	Notify string `json:"notify,omitempty"`
 }
 
 type Response struct {
@@ -191,12 +206,13 @@ func deploy(req Request, cfg Config) Response {
 		return Response{Error: err.Error()}
 	}
 
+	id := p.deployID(req.Commit)
 	mu.Lock()
-	d, exists := deploys[req.Commit]
+	d, exists := deploys[id]
 	mu.Unlock()
 	if !exists {
 		var resp Response
-		if d, resp = start(req.Commit, req.Branch, p.app, "https://"+p.hosts[0], cfg); d == nil {
+		if d, resp = start(req.Commit, id, req.Branch, p, "https://"+p.hosts[0], cfg); d == nil {
 			return resp
 		}
 	}
@@ -204,7 +220,7 @@ func deploy(req Request, cfg Config) Response {
 	urls, err := applyRoutes(d, p, savedDeployment{ID: d.Commit, Req: req})
 	if err != nil {
 		if !exists {
-			stop(req.Commit)
+			stop(id)
 		}
 		return Response{Error: err.Error()}
 	}
@@ -248,13 +264,15 @@ func appDirs(app string) (data, env string, err error) {
 	return data, env, nil
 }
 
-func start(commit, branch, app, url string, cfg Config) (*Deploy, Response) {
+// start builds and runs commit as deployment id, with p's env.
+func start(commit, id, branch string, p plan, url string, cfg Config) (*Deploy, Response) {
+	app := p.env
 	data, env, err := appDirs(app)
 	if err != nil {
 		return nil, Response{Error: msg("deploy.app_folders", "err", err)}
 	}
 
-	dir := filepath.Join(buildsDir, commit)
+	dir := filepath.Join(buildsDir, id)
 	if _, err := os.Stat(dir); errors.Is(err, fs.ErrNotExist) {
 		if err := export(commit, dir); err != nil {
 			os.RemoveAll(dir)
@@ -284,12 +302,12 @@ func start(commit, branch, app, url string, cfg Config) (*Deploy, Response) {
 	if err := os.Chown(appRunDir, int(appCred.Uid), int(appCred.Gid)); err != nil {
 		return nil, Response{Error: msg("deploy.socket_folder", "err", err)}
 	}
-	sock := filepath.Join(appRunDir, commit+".sock")
-	report := filepath.Join(appRunDir, commit+".report")
+	sock := filepath.Join(appRunDir, id+".sock")
+	report := filepath.Join(appRunDir, id+".report")
 	os.Remove(sock)
 	os.Remove(report)
 
-	logf, err := os.OpenFile(filepath.Join(logsDir, commit+".log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	logf, err := os.OpenFile(filepath.Join(logsDir, id+".log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
 		return nil, Response{Error: msg("deploy.log_file", "err", err)}
 	}
@@ -309,7 +327,8 @@ func start(commit, branch, app, url string, cfg Config) (*Deploy, Response) {
 	}
 
 	d := &Deploy{
-		Commit:  commit,
+		Commit:  id,
+		App:     p.app,
 		Branch:  branch,
 		PID:     run.Process.Pid,
 		Started: time.Now(),
@@ -324,12 +343,12 @@ func start(commit, branch, app, url string, cfg Config) (*Deploy, Response) {
 	}()
 
 	mu.Lock()
-	deploys[commit] = d
+	deploys[id] = d
 	mu.Unlock()
 
 	if err := waitSocket(d, 5*time.Second); err != nil {
-		tail := logTail(commit, logStart, 20)
-		stop(commit)
+		tail := logTail(id, logStart, 20)
+		stop(id)
 		if r, ok := readReport(report, app); ok && len(r.MissingEnv) > 0 {
 			return nil, missingEnvError(r, app)
 		}
@@ -355,7 +374,7 @@ func readReport(path, app string) (dgettenv.Report, bool) {
 }
 
 func envTemplate(app string) Response {
-	if label(app) != app || app == "" {
+	if !validEnvName(app) {
 		return Response{Error: msg("env.bad_app", "app", app)}
 	}
 	data, err := os.ReadFile(filepath.Join(keysDir, app+".json"))
@@ -383,7 +402,7 @@ func envTemplate(app string) Response {
 }
 
 func envGet(app string) Response {
-	if label(app) != app || app == "" {
+	if !validEnvName(app) {
 		return Response{Error: msg("env.bad_app", "app", app)}
 	}
 	data, err := os.ReadFile(filepath.Join(envDir, app+".env"))
@@ -394,7 +413,7 @@ func envGet(app string) Response {
 }
 
 func envSet(app, env string) Response {
-	if label(app) != app || app == "" {
+	if !validEnvName(app) {
 		return Response{Error: msg("env.bad_app", "app", app)}
 	}
 	_, path, err := appDirs(app)
@@ -507,13 +526,25 @@ func stop(commit string) {
 	gitMu.Unlock()
 }
 
+// retire stops deployment id and, once no deployment of its commit is left,
+// lets the commit go.
 func retire(id string) {
 	stop(id)
-	if hashRegexp.MatchString(id) {
-		gitMu.Lock()
-		defer gitMu.Unlock()
-		exec.Command("git", "--git-dir="+repoPath, "update-ref", "-d", "refs/dgett/"+id).Run()
+	commit := id[:min(40, len(id))]
+	if !hashRegexp.MatchString(commit) {
+		return
 	}
+	mu.Lock()
+	for other := range deploys {
+		if strings.HasPrefix(other, commit) {
+			mu.Unlock()
+			return
+		}
+	}
+	mu.Unlock()
+	gitMu.Lock()
+	defer gitMu.Unlock()
+	exec.Command("git", "--git-dir="+repoPath, "update-ref", "-d", "refs/dgett/"+commit).Run()
 }
 
 func killGroup(pid int, done chan struct{}) {
@@ -651,6 +682,14 @@ func handle(conn net.Conn) {
 
 	case "ls":
 		enc.Encode(list(req.Index))
+
+	case "run":
+		uid, err := peerUID(conn)
+		if err != nil {
+			enc.Encode(Response{Error: msg("daemon.peer_credentials", "err", err)})
+			return
+		}
+		enc.Encode(procStart(req, uid))
 
 	default:
 		enc.Encode(Response{Error: msg("daemon.unknown_command", "cmd", req.Cmd)})
@@ -872,7 +911,7 @@ func rmChecked(commit string) Response {
 	mu.Lock()
 	d := deploys[commit]
 	mu.Unlock()
-	if d == nil || (d.w == nil && !d.Null) {
+	if d == nil || (d.w == nil && !d.Null && !d.Proc) {
 		if resp := checkCommit(commit); resp != nil {
 			return *resp
 		}
@@ -1047,7 +1086,8 @@ func main() {
 	log.SetFlags(0)
 	defer printCancelled()
 	cmd := parsecommand()
-	if cmd != "--daemon" && cmd != "--stdio" && !(cmd == "rm" && len(os.Args) == 3 && isPos(os.Args[2])) {
+	// Plumbing resets it itself, since ux-variable and ux-message must not.
+	if cmd != "" && cmd != "--daemon" && cmd != "--stdio" && !(cmd == "rm" && len(os.Args) == 3 && isPos(os.Args[2])) {
 		resetConfirm()
 	}
 	switch cmd {
@@ -1071,6 +1111,7 @@ func main() {
 		if plumbing() {
 			return
 		}
+		resetConfirm()
 		requireConfig(requireRepo())
 		conn, err := net.Dial("unix", sockPath)
 		if err != nil {
@@ -1092,7 +1133,10 @@ func main() {
 	case "rm":
 		rmCmd(os.Args[2:])
 
-	case "basic.dgett", "full.dgett":
+	case "log":
+		logCmd(os.Args[2:])
+
+	case "basic.dgett", "full.dgett", "config.toml":
 		data, err := templates.ReadFile("templates/" + cmd)
 		if err != nil {
 			log.Fatal(err)
@@ -1100,7 +1144,7 @@ func main() {
 		os.Stdout.Write(data)
 
 	case "--help", "-h":
-		sayOut("usage", "caddy_dir", caddyDir, "caddyfile", caddyfile)
+		sayOut("usage", "caddy_dir", caddyDir, "caddyfile", caddyfile, "global", tilde(globalConfigPath()))
 
 	default:
 		rs := loadRemotes()
@@ -1119,11 +1163,19 @@ func main() {
 			fmt.Print(request(Request{Cmd: "env", App: app}).Template)
 			return
 		}
+		if backgrounded() {
+			runCmd(os.Args[1:])
+			return
+		}
 		if len(os.Args) > 2 && isCommand(os.Args[2]) {
 			rs.unknownRemoteArgs(cmd, os.Args[2:])
 			exit(2)
 		}
 		say("unknown_command", "cmd", cmd)
+		if _, err := exec.LookPath(cmd); err == nil {
+			say("unknown_command.bg", "cmd", cmd, "args", strings.Join(quoteAll(os.Args[1:]), " "))
+			exit(2)
+		}
 		if allPos(os.Args[1:]) {
 			say("unknown_command.rm", "args", strings.Join(os.Args[1:], " "))
 			exit(2)

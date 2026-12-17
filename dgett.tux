@@ -15,10 +15,11 @@ let <name> = <style>  # note
 Messages, after pm2 (chalk's colors)
 let red    = bold 1     # the thing that's wrong: chalk.red.bold, pm2's errored status
 let cyan   = bold 6     # names and paths: chalk.bold.cyan, pm2's ids and headers
-let orange = bold 208   # deployment ids
+let blue   = bold 12    # deployment ids
 let gray   = 8          # footnotes: chalk.gray, pm2's "disabled" and borders
 let yellow = bold 3     # notices: chalk.yellow.bold, pm2's restart status
-let hint   = bold 4     # suggested commands: chalk.bold.blue, pm2's "Use --update-env" hint
+let hint   = bold 3     # suggested commands: chalk.bold.blue, pm2's "Use --update-env" hint
+let remote.file = 238  # where a remote is defined, in the remotes list
 
 The dgett ls table
 let table.border    = 8       # box drawing
@@ -26,35 +27,55 @@ let table.title     = bold 15 # the host name in the top border
 let table.header    = bold 13 
 let ls.none         = 8       # a "-" for a value that doesn't apply
 let ls.index        = 214     # the # to rm by
-let ls.name         = bold 15 
-let ls.same         = 8     # a name or branch the row above already shows
-let ls.watch        = 4       # "watch" in place of a commit
-let ls.running      = 10
+let ls.name.0       = bold #7cc4ff
+let ls.name.1       = bold #ffb26b
+let ls.name.2       = bold #8fe08f
+let ls.name.3       = bold #ff8fa3
+let ls.name.4       = bold #c9a7ff
+let ls.name.5       = bold #f2d675
+let ls.name.6       = bold #6fe0d0
+let ls.name.7       = bold #ffb3e6
+let ls.same         = 8     # a branch the row above already shows
+let ls.watch        = 12      # "watch" in place of a commit
+let ls.proc         = 12      # "proc" in place of a commit, for dgett <cmd>... &
+let ls.running      = 46
+let ls.exited       = 22       # a background command that exited 0
 let ls.stopped      = 1
+let ls.failed       = 1       # a background command that exited non-zero or was killed
+let ls.erroring     = 9       # a running background command that has written to stderr
 let ls.null         = 8
 let ls.idle         = 8     # uptime of an app that isn't running
-let ls.env.ok       = 10
+let ls.env.ok       = 2
 let ls.env.empty    = 3
 let ls.env.missing  = 1
 let ls.host         = bold    # hosts, when the app's own host is among them
+let ls.link         = underline
 
 [usage]
 usage: dgett [COMMAND]...
   dgett               deploy repo over localhost
   dgett ls            list managed processes
   dgett rm            delete a process by ls index, commit or localname:branch[:commit]
+  dgett log <N>       print a process's log by ls index, following it while it runs
   dgett <app>.env     print an env file template for an app
+  dgett <cmd>... &    run a command in the background, track it in dgett ls
   dgett --daemon      run daemon
   dgett -h | --help   print this message
 
 dgett accepts extra plumbing commands via stdin:
   echo help | dgett   print plumbing usage
 
-A .dgett file must be present to deploy. Templates available with "dgett basic.dgett" and "dgett full.dgett"
-Caddy routes are written to {caddy_dir}/ and loaded by {caddyfile}
+A .dgett file must be present to deploy. Templates available with "dgett
+basic.dgett" and "dgett full.dgett". Caddy routes are written to {caddy_dir}/
+and loaded by {caddyfile}. Global config active at {global}
 
 [unknown_command]
 unknown command: <red>{cmd}</red>
+
+[unknown_command.bg]
+did you mean to run {cmd} in the background?
+
+$ dgett {args} &
 
 [unknown_command.rm]
 did you mean to remove by ls index?
@@ -110,6 +131,14 @@ example .dgett:
 
 [config.bad_remote]
 {file}: bad remote "{name}", want an ssh host
+
+[config.bad_notify]
+{file}: bad notify "{url}", want an http(s) URL
+
+[config.no_notify]
+ntfy needs a notify URL in {file}
+
+$ notify = "https://ntfy.sh/<topic>" # add to {file}
 
 [deps.missing]
 missing <red>{n}</red> dependencies <red>{deps}</red> for user <cyan>{user}</cyan>:
@@ -265,22 +294,27 @@ missing deployment identifier
 
 $ dgett rm <N|commit|localname:branch[:commit]>... # usage
 
+[log.usage]
+missing ls index
+
+$ dgett log <N> # usage
+
 [rm.removed]
-removed <orange>{target}</orange>
+removed <blue>{target}</blue>
 
 [rm.ambiguous]
-<orange>{arg}</orange> is ambiguous, it matches {n} deployments
+<blue>{arg}</blue> is ambiguous, it matches {n} deployments
 
 $ dgett rm {targets}
 
 [rm.pick_commit]
-specify a commit for <orange>{arg}</orange>, it matches {n} deployments
+specify a commit for <blue>{arg}</blue>, it matches {n} deployments
 
 $ dgett rm {targets}
 $ dgett rm {all}
 
 [rm.pick_branch]
-specify a branch for <orange>{name}</orange>
+specify a branch for <blue>{name}</blue>
 
 $ dgett rm {targets}
 
@@ -305,29 +339,55 @@ deployment <red>#{n}</red> was removed since the last <cyan>dgett ls</cyan>
 $ dgett ls # list deployments
 
 [rm.confirm]
-are you sure you want to delete <orange>{names}</orange>?
+are you sure you want to delete <blue>{names}</blue>?
 
-$ run to confirm:
+run to confirm:
 $ dgett rm {args}
 
 [rm.confirm_index]
-are you sure you want to delete <orange>{target}</orange>?
+are you sure you want to delete <blue>{target}</blue>?
 
-$ run again to confirm:
+run again to confirm:
 $ dgett rm {n}
 
 [rm.cancelled]
 <yellow>cancelled pending {cmd}</yellow>
 
+[run.not_found]
+command not found: <red>{cmd}</red>
+
+[run.bad_dir]
+cannot run in <red>{dir}</red>
+
+[run.failed]
+start failed: {err}
+
 [plumbing.usage]
 usage: echo [COMMAND]... | dgett
-  null <localname> <branch>   deploy a null app
-  help                        print this message
+  null <localname> <branch>          deploy a null app
+  ux-variable <name>                 print a let's color code from dgett.tux
+  ux-message <key> [name=value]...   print a dgett.tux message with values filled in
+  ntfy                               with dgett <cmd>... &, POST to the global notify URL when it ends
+  help                               print this message
 
 [plumbing.unknown]
 unknown plumbing command: <red>{cmd}</red>
 
 $ echo help | dgett # plumbing usage
+
+[plumbing.ntfy_alone]
+ntfy goes with a background command
+
+$ echo ntfy | dgett <cmd>... & # notify when it ends
+
+[plumbing.no_ux_variable]
+no let <red>{name}</red> in dgett.tux
+
+[plumbing.no_ux_message]
+no message <red>[{key}]</red> in dgett.tux
+
+[plumbing.bad_ux_pair]
+<red>{pair}</red> is not name=value
 
 [plumbing.bad_null]
 invalid null deploy "{app}" "{branch}"
@@ -373,8 +433,12 @@ they must match:
 $ {local_entry} # in {global_file}
 $ {global_entry} # in {local_file}
 
-[remote.list_header]
+[remote.list]
 remotes:
+  {name}  {target}  <remote.file>{file}</remote.file>  {mark}
+
+[remote.list.conflict]
+<red>conflict</red>
 
 [remote.did_you_mean]
 did you mean to deploy to remote <cyan>{names}</cyan>?

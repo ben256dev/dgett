@@ -1,9 +1,24 @@
 package main
 
 import (
+	"regexp"
 	"strings"
 	"unicode/utf8"
 )
+
+// escapes matches an OSC 8 hyperlink opener or closer, or an SGR style
+// sequence, none of which take columns.
+var escapes = regexp.MustCompile("\033]8;;[^\033]*\033\\\\|\033\\[[0-9;]*m")
+
+// width is the columns text takes, not counting escape sequences.
+func width(text string) int {
+	return utf8.RuneCountInString(escapes.ReplaceAllString(text, ""))
+}
+
+// hyperlink makes text a link to url in terminals that support OSC 8.
+func hyperlink(url, text string) string {
+	return "\033]8;;" + url + "\033\\" + text + "\033]8;;\033\\"
+}
 
 // cell is one table cell: plain text, and the escape codes to color it with
 // (style, from the lets in dgett.tux).
@@ -21,7 +36,7 @@ func renderTable(title string, headers []string, rows [][]cell) string {
 	}
 	for _, row := range rows {
 		for i, c := range row {
-			widths[i] = max(widths[i], utf8.RuneCountInString(c.text))
+			widths[i] = max(widths[i], width(c.text))
 		}
 	}
 
@@ -64,7 +79,7 @@ func renderTable(title string, headers []string, rows [][]cell) string {
 			} else {
 				b.WriteString(c.text)
 			}
-			b.WriteString(strings.Repeat(" ", w-utf8.RuneCountInString(c.text)+1))
+			b.WriteString(strings.Repeat(" ", w-width(c.text)+1))
 			b.WriteString(bar)
 		}
 		return b.String()

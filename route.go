@@ -31,8 +31,9 @@ var (
 )
 
 // appName is the app name for a .dgett name, which may be a domain:
-// "ben256.com" gives "ben256".
+// "ben256.com" and "www.ben256.com" give "ben256".
 func appName(name string) string {
+	name = strings.TrimPrefix(strings.ToLower(name), "www.")
 	if i := strings.LastIndex(name, "."); i > 0 {
 		name = name[:i]
 	}
@@ -52,9 +53,34 @@ func label(s string) string {
 
 type plan struct {
 	app    string
+	env    string
 	branch string
 	hosts  []string
 	files  map[string]string
+	// redirect is a host that permanently redirects to hosts[0], written in
+	// the same route file: the apex of a www master.
+	redirect string
+}
+
+// envName names the env file and the data and cache folders of a deployment.
+// With a master, the master's are kept apart from every other branch's.
+func envName(app, branch string, cfg Config) string {
+	if cfg.Master == "" || branch == cfg.Master {
+		return app
+	}
+	return app + "--dev"
+}
+
+// validEnvName reports whether name is one envName can give.
+func validEnvName(name string) bool {
+	app := strings.TrimSuffix(name, "--dev")
+	return app != "" && label(app) == app
+}
+
+// deployID is the id of a commit deployment. A commit deployed both as master
+// and as another branch runs twice, once with each env.
+func (p plan) deployID(commit string) string {
+	return commit + strings.TrimPrefix(p.env, p.app)
 }
 
 func planRoutes(req Request, cfg Config) (plan, error) {
@@ -67,7 +93,7 @@ func planRoutes(req Request, cfg Config) (plan, error) {
 		return p, msgErr("route.no_app_name", "name", name)
 	}
 
-	base := p.app + ".localhost"
+	base, master := p.app+".localhost", ""
 	if req.Domain != "" {
 		if !domainRegexp.MatchString(req.Domain) {
 			return p, msgErr("route.bad_domain", "domain", req.Domain)
@@ -75,10 +101,14 @@ func planRoutes(req Request, cfg Config) (plan, error) {
 		if req.Dirty || req.Branch == "" {
 			return p, msgErr("route.remote_needs_branch")
 		}
-		base = req.Domain
+		base = strings.TrimPrefix(req.Domain, "www.")
+		if base != req.Domain {
+			master = req.Domain
+		}
 	}
 
 	if req.Dirty || req.Branch == "" {
+		p.env = envName(p.app, "", cfg)
 		h := req.Commit[:7] + "." + base
 		p.hosts = append(p.hosts, h)
 		p.files[h] = p.app + "--" + req.Commit[:7] + ".caddy"
@@ -93,9 +123,16 @@ func planRoutes(req Request, cfg Config) (plan, error) {
 		return p, msgErr("route.label_is_digest", "branch", req.Branch, "label", bl)
 	}
 	p.branch = req.Branch
+	p.env = envName(p.app, req.Branch, cfg)
 	if cfg.Master != "" && req.Branch == cfg.Master {
-		p.hosts = append(p.hosts, base)
-		p.files[base] = p.app + ".caddy"
+		if master != "" {
+			p.hosts = append(p.hosts, master)
+			p.files[master] = p.app + ".caddy"
+			p.redirect = base
+		} else {
+			p.hosts = append(p.hosts, base)
+			p.files[base] = p.app + ".caddy"
+		}
 	} else {
 		h := bl + "." + base
 		p.hosts = append(p.hosts, h)
@@ -120,6 +157,10 @@ func applyRoutes(d *Deploy, p plan, saved savedDeployment) ([]string, error) {
 	changes := map[string][]byte{}
 	for _, h := range p.hosts {
 		changes[filepath.Join(caddyDir, p.files[h])] = []byte(fmt.Sprintf("%s {\n\treverse_proxy unix/%s\n}\n", h, upstream))
+	}
+	if p.redirect != "" {
+		f := filepath.Join(caddyDir, p.files[p.hosts[0]])
+		changes[f] = append(changes[f], fmt.Sprintf("\n%s {\n\tredir https://%s{uri} permanent\n}\n", p.redirect, p.hosts[0])...)
 	}
 	// Drop routes this branch held that the plan no longer has, like
 	// main.<app> from before master stopped getting a branch host.

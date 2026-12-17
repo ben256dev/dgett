@@ -10,7 +10,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"text/tabwriter"
 
 	"github.com/BurntSushi/toml"
 )
@@ -18,6 +17,8 @@ import (
 // GlobalConfig is the optional per-user config, ~/.config/dgett/config.toml.
 type GlobalConfig struct {
 	Remotes map[string]string `toml:"remotes"`
+	// Notify is a URL the daemon POSTs to when a "dgett <cmd>... &" ends.
+	Notify string `toml:"notify"`
 }
 
 func globalConfigPath() string {
@@ -70,7 +71,28 @@ func parseGlobalConfig(raw, path string) (GlobalConfig, *Response) {
 	if extra := md.Undecoded(); len(extra) > 0 {
 		return cfg, &Response{Error: msg("config.unknown_key", "file", shown, "key", extra[0].String())}
 	}
+	if cfg.Notify != "" && !strings.HasPrefix(cfg.Notify, "https://") && !strings.HasPrefix(cfg.Notify, "http://") {
+		return cfg, &Response{Error: msg("config.bad_notify", "file", shown, "url", cfg.Notify)}
+	}
 	return cfg, validateRemotes(shown, cfg.Remotes)
+}
+
+// loadGlobal reads the global config, if any, and exits on a broken one.
+func loadGlobal(path string) GlobalConfig {
+	var cfg GlobalConfig
+	if path == "" {
+		return cfg
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return cfg
+	}
+	cfg, resp := parseGlobalConfig(string(data), path)
+	if resp != nil {
+		fmt.Fprintln(os.Stderr, resp.Error)
+		exit(1)
+	}
+	return cfg
 }
 
 // repoTop returns the top of the git repo in the current folder, without
@@ -142,17 +164,7 @@ func mergeRemotes(global map[string]string, globalFile string, local map[string]
 // exits on a broken one.
 func loadRemotes() remoteSet {
 	rs := remoteSet{globalPath: globalConfigPath()}
-	var global GlobalConfig
-	if rs.globalPath != "" {
-		if data, err := os.ReadFile(rs.globalPath); err == nil {
-			cfg, resp := parseGlobalConfig(string(data), rs.globalPath)
-			if resp != nil {
-				fmt.Fprintln(os.Stderr, resp.Error)
-				exit(1)
-			}
-			global = cfg
-		}
-	}
+	global := loadGlobal(rs.globalPath)
 	var localRemotes map[string]string
 	localFile := ""
 	if top, ok := repoTop(); ok {
@@ -203,19 +215,23 @@ func (rs remoteSet) names() []string {
 
 // printRemotes lists every remote and the file it comes from.
 func (rs remoteSet) printRemotes() {
-	say("remote.list_header")
-	w := tabwriter.NewWriter(os.Stderr, 0, 4, 2, ' ', 0)
+	var names, targets, files, marks []string
+	add := func(d remoteDef, mark string) {
+		names = append(names, d.name)
+		targets = append(targets, d.target)
+		files = append(files, d.file)
+		marks = append(marks, mark)
+	}
 	for _, name := range rs.names() {
 		if c, ok := rs.conflicts[name]; ok {
 			for _, d := range c {
-				fmt.Fprintf(w, "  %s\t%s\t\033[38;5;238m%s\033[0m\t\033[1;31mconflict\033[0m\n", d.name, d.target, d.file)
+				add(d, msg("remote.list.conflict"))
 			}
 			continue
 		}
-		d := rs.defs[name]
-		fmt.Fprintf(w, "  %s\t%s\t\033[38;5;238m%s\033[0m\n", d.name, d.target, d.file)
+		add(rs.defs[name], "")
 	}
-	w.Flush()
+	say("remote.list", "name", names, "target", targets, "file", files, "mark", marks)
 }
 
 // unknownRemote explains a command that is neither built in nor a remote.
@@ -268,7 +284,7 @@ func (rs remoteSet) global() map[string]string {
 // that "dgett <name> <arg>" was meant to run it on a remote called name.
 func isCommand(arg string) bool {
 	switch arg {
-	case "ls", "rm", "-h", "--help", "basic.dgett", "full.dgett":
+	case "ls", "rm", "log", "-h", "--help", "basic.dgett", "full.dgett", "config.toml":
 		return true
 	}
 	return strings.HasSuffix(arg, ".env") && len(arg) > len(".env")

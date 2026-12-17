@@ -201,6 +201,17 @@ func TestTakePending(t *testing.T) {
 // The tests below only take paths of rmPos that remove nothing: removal
 // writes /var/lib/dgett and is covered by test/run.sh against the daemon.
 
+// checkReply checks that resp failed with the dgett.tux message key and
+// values, rendered by dgett's own code, so rewording or recoloring a
+// message in dgett.tux never breaks a test.
+func checkReply(t *testing.T, resp Response, key string, kv ...any) {
+	t.Helper()
+	e, h := errHint(key, kv...)
+	if resp.OK || resp.Error != e || resp.Hint != h {
+		t.Errorf("got error %q hint %q, want [%s] error %q hint %q", resp.Error, resp.Hint, key, e, h)
+	}
+}
+
 func TestRmPosAsks(t *testing.T) {
 	withDeploys(t, fakeNull("foo", "main", "aaaaaaa", time.Now()))
 	list(true)
@@ -208,15 +219,7 @@ func TestRmPosAsks(t *testing.T) {
 	if resp.OK {
 		t.Fatal("first rm N removed without asking")
 	}
-	if !strings.Contains(resp.Error, "are you sure you want to delete") || !strings.Contains(resp.Error, "foo:main:aaaaaaa") {
-		t.Errorf("error = %q", resp.Error)
-	}
-	if !strings.Contains(resp.Hint, "run again to confirm:\ndgett rm 0") {
-		t.Errorf("hint = %q", resp.Hint)
-	}
-	if strings.Contains(resp.Hint, "#") {
-		t.Errorf("hint has a # comment: %q", resp.Hint)
-	}
+	checkReply(t, resp, "rm.confirm_index", "target", "foo:main:aaaaaaa", "n", 0)
 	if resp.Cancelled != "" {
 		t.Errorf("nothing was pending but cancelled %q", resp.Cancelled)
 	}
@@ -249,12 +252,7 @@ func TestRmPosOutOfRange(t *testing.T) {
 	for _, pos := range []int{1, 99, -1} {
 		pending.pos, pending.commit, pending.at = 0, fakeCommit("aaaaaaa"), time.Now()
 		resp := rmPos(pos)
-		if resp.OK || !strings.Contains(resp.Error, "no deployment") {
-			t.Errorf("rmPos(%d) = %+v", pos, resp)
-		}
-		if !strings.Contains(resp.Hint, "dgett ls") {
-			t.Errorf("rmPos(%d) hint = %q", pos, resp.Hint)
-		}
+		checkReply(t, resp, "rm.no_index", "n", pos)
 		if resp.Cancelled != "dgett rm 0" || pending.commit != "" {
 			t.Errorf("rmPos(%d) did not cancel the pending rm 0", pos)
 		}
@@ -267,16 +265,12 @@ func TestRmPosRemovedSinceLs(t *testing.T) {
 	list(true)
 	delete(deploys, d.Commit)
 	resp := rmPos(0)
-	if resp.OK || !strings.Contains(resp.Error, "was removed since the last") {
-		t.Errorf("resp = %+v", resp)
-	}
+	checkReply(t, resp, "rm.index_gone", "n", 0)
 }
 
 func TestRmPosNoLs(t *testing.T) {
 	withDeploys(t, fakeNull("foo", "main", "aaaaaaa", time.Now()))
-	if resp := rmPos(0); resp.OK || !strings.Contains(resp.Error, "no deployment") {
-		t.Errorf("rm 0 before any ls: %+v", resp)
-	}
+	checkReply(t, rmPos(0), "rm.no_index", "n", 0)
 }
 
 func TestRmPosExpired(t *testing.T) {
@@ -284,9 +278,7 @@ func TestRmPosExpired(t *testing.T) {
 	list(true)
 	rmPos(0)
 	pending.at = time.Now().Add(-2 * confirmWindow)
-	if resp := rmPos(0); resp.OK || !strings.Contains(resp.Error, "are you sure") {
-		t.Errorf("expired confirmation was accepted: %+v", resp)
-	}
+	checkReply(t, rmPos(0), "rm.confirm_index", "target", "foo:main:aaaaaaa", "n", 0)
 }
 
 func TestLsResetsPending(t *testing.T) {
