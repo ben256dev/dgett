@@ -1173,7 +1173,7 @@ func main() {
 		}
 		say("unknown_command", "cmd", cmd)
 		if _, err := exec.LookPath(cmd); err == nil {
-			say("unknown_command.bg", "cmd", cmd, "args", strings.Join(quoteAll(os.Args[1:]), " "))
+			say("unknown_command.bg", "cmd", cmd, "pipe", pipeHint(), "args", strings.Join(quoteAll(os.Args[1:]), " "))
 			exit(2)
 		}
 		if allPos(os.Args[1:]) {

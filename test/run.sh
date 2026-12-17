@@ -169,7 +169,11 @@ check "dgett N word is not an index" '! says unknown_command.rm args="1 abc"'
 run "$D" 1000
 check "4 digits is not an index" '! says unknown_command.rm args=1000'
 run "$D" sh -c 'exit 3'
-check "a program in the foreground suggests &" 'code 2 && says unknown_command cmd=sh && says unknown_command.bg cmd=sh args="sh -c '"'"'exit 3'"'"'"'
+check "a program in the foreground suggests &" 'code 2 && says unknown_command cmd=sh && says unknown_command.bg cmd=sh pipe= args="sh -c '"'"'exit 3'"'"'"'
+feed 'ntfy\n' "$D" sh -c 'exit 3'
+check "the & hint keeps piped stdin" 'code 2 && says unknown_command.bg cmd=sh pipe="echo ntfy | " args="sh -c '"'"'exit 3'"'"'"'
+feed 'ntfy\n\nntfy  x\n' "$D" sh -c 'exit 3'
+check "the & hint keeps several piped lines" 'code 2 && says unknown_command.bg cmd=sh pipe="printf '"'"'%s\\n'"'"' ntfy '"'"'ntfy  x'"'"' | " args="sh -c '"'"'exit 3'"'"'"'
 run "$D" log
 check "log without an index prints usage" 'code 2 && says log.usage'
 run "$D" log abc
@@ -207,7 +211,9 @@ check "add hint for the global file" 'says remote.add_global table="remotes = { 
 run "$D" p
 check "close match outside a repo" 'code 2 && says remote.did_you_mean names=pi close=pi'
 run "$D" 25 ls
-check "close remote with a command" 'code 2 && says remote.unknown_args name=25 && says remote.did_you_mean_args names=256 close=256 rest=ls cmd=ls'
+check "close remote with a command" 'code 2 && says remote.unknown_args name=25 && says remote.did_you_mean_args names=256 close=256 pipe= rest=ls cmd=ls'
+feed 'ntfy\n' "$D" 25 rm 'a b'
+check "close remote hint keeps piped stdin and quotes args" 'code 2 && says remote.did_you_mean_args names=256 close=256 pipe="echo ntfy | " rest="rm '"'"'a b'"'"'" cmd=rm'
 check "close remote lists remotes and the global add hint" 'says remote.list name=256 name=pi target=ben@ssh.example target=ben@pi.local file=$cfg file=$cfg mark= mark= && says remote.add_global table="remotes = { 256 = \"ben@ssh.example\", pi = \"ben@pi.local\", 25 = \"user@host\" }" global=$cfg'
 printf 'run = "true"\nremotes = { x = "a@b" }\n' >"$repo_t/.dgett"
 runin "$repo_t" "$D" zz

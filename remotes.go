@@ -295,7 +295,7 @@ func isCommand(arg string) bool {
 func (rs remoteSet) unknownRemoteArgs(name string, args []string) {
 	say("remote.unknown_args", "name", name)
 	fmt.Fprintln(os.Stderr)
-	rest := strings.Join(args, " ")
+	rest := strings.Join(quoteAll(args), " ")
 	var close []string
 	for _, n := range rs.names() {
 		if editDistance(name, n) <= max(1, len([]rune(name))/3) {
@@ -303,7 +303,7 @@ func (rs remoteSet) unknownRemoteArgs(name string, args []string) {
 		}
 	}
 	if len(close) > 0 {
-		say("remote.did_you_mean_args", "names", strings.Join(close, " or "), "close", close, "rest", rest, "cmd", args[0])
+		say("remote.did_you_mean_args", "names", strings.Join(close, " or "), "close", close, "pipe", pipeHint(), "rest", rest, "cmd", args[0])
 		fmt.Fprintln(os.Stderr)
 	}
 	if len(rs.defs)+len(rs.conflicts) > 0 {

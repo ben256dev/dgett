@@ -75,7 +75,7 @@ unknown command: <red>{cmd}</red>
 [unknown_command.bg]
 did you mean to run {cmd} in the background?
 
-$ dgett {args} &
+$ {pipe}dgett {args} &
 
 [unknown_command.rm]
 did you mean to remove by ls index?
@@ -466,4 +466,4 @@ unknown remote: <red>{name}</red>
 [remote.did_you_mean_args]
 did you mean remote <cyan>{names}</cyan>?
 
-$ dgett {close} {rest} # run {cmd} on {close}
+$ {pipe}dgett {close} {rest} # run {cmd} on {close}

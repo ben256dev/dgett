@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 )
@@ -89,20 +90,46 @@ func plumbing() bool {
 	return true
 }
 
-// stdinLines splits piped stdin into plumbing lines, skipping blank ones.
-// A terminal on stdin is no plumbing.
-func stdinLines() [][]string {
+// stdinText is the non-blank lines piped into dgett, read once so a hint can
+// repeat them after they've been parsed. A terminal on stdin is no plumbing.
+var stdinText = sync.OnceValue(func() []string {
 	if fi, err := os.Stdin.Stat(); err != nil || fi.Mode()&os.ModeCharDevice != 0 {
 		return nil
 	}
-	var lines [][]string
+	var lines []string
 	sc := bufio.NewScanner(io.LimitReader(os.Stdin, 1<<20))
 	for sc.Scan() {
-		if f := splitLine(sc.Text()); len(f) > 0 {
-			lines = append(lines, f)
+		if len(splitLine(sc.Text())) > 0 {
+			lines = append(lines, sc.Text())
 		}
 	}
 	return lines
+})
+
+// stdinLines splits piped stdin into plumbing lines, skipping blank ones.
+func stdinLines() [][]string {
+	var lines [][]string
+	for _, l := range stdinText() {
+		lines = append(lines, splitLine(l))
+	}
+	return lines
+}
+
+// pipeHint is what to put before "dgett" in a suggested command so it gets
+// the same stdin, like "echo ntfy | ", or "" when nothing was piped.
+func pipeHint() string {
+	lines := stdinText()
+	switch len(lines) {
+	case 0:
+		return ""
+	case 1:
+		l := lines[0]
+		if f := strings.Fields(l); strings.Join(f, " ") == l {
+			return "echo " + strings.Join(quoteAll(f), " ") + " | "
+		}
+		return "echo " + shellQuote(l) + " | "
+	}
+	return `printf '%s\n' ` + strings.Join(quoteAll(lines), " ") + " | "
 }
 
 // uxVariable prints the escape sequence of a let in dgett.tux.
