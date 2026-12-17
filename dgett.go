@@ -39,9 +39,9 @@ var (
 	deploys = map[string]*Deploy{}
 	lsIndex []string
 	pending struct {
-		pos    int
-		commit string
-		at     time.Time
+		pos     []int
+		commits []string
+		at      time.Time
 	}
 )
 
@@ -111,7 +111,7 @@ type Request struct {
 	Domain string `json:"domain,omitempty"`
 	Env    string `json:"env,omitempty"`
 	Index  bool   `json:"index,omitempty"`
-	Pos    int    `json:"pos"`
+	Pos    []int  `json:"pos,omitempty"`
 	// Args, Dir and Environ are the command a "run" request starts.
 	Args    []string `json:"args,omitempty"`
 	Dir     string   `json:"dir,omitempty"`
@@ -583,7 +583,7 @@ func list(index bool) Response {
 		return out[i].Commit < out[j].Commit
 	})
 	if index {
-		pending.commit = ""
+		pending.commits = nil
 		lsIndex = make([]string, len(out))
 		for i := range out {
 			lsIndex[i] = out[i].Commit
@@ -607,7 +607,7 @@ func handle(conn net.Conn) {
 	var cancelled string
 	if req.Cmd != "rmpos" {
 		mu.Lock()
-		cancelled = takePending(-1, "")
+		cancelled = takePending(nil, nil)
 		mu.Unlock()
 	}
 
@@ -924,48 +924,72 @@ func rmChecked(commit string) Response {
 const confirmWindow = time.Minute
 
 // takePending clears the pending confirmation and returns the command it
-// was for, unless it was for pos and commit (or had expired). mu is held.
-func takePending(pos int, commit string) string {
+// was for, unless it was for pos and commits (or had expired). mu is held.
+func takePending(pos []int, commits []string) string {
 	p := pending
-	pending.commit = ""
-	if p.commit == "" || time.Since(p.at) >= confirmWindow || (p.pos == pos && p.commit == commit) {
+	pending.commits = nil
+	if p.commits == nil || time.Since(p.at) >= confirmWindow || (slices.Equal(p.pos, pos) && slices.Equal(p.commits, commits)) {
 		return ""
 	}
-	return fmt.Sprintf("dgett rm %d", p.pos)
+	return "dgett rm " + joinInts(p.pos)
 }
 
-func rmPos(pos int) Response {
+func joinInts(ns []int) string {
+	s := make([]string, len(ns))
+	for i, n := range ns {
+		s[i] = strconv.Itoa(n)
+	}
+	return strings.Join(s, " ")
+}
+
+// rmPos removes the deployments at ls indexes pos, but only when the same
+// "dgett rm N..." was asked for just before; otherwise it asks.
+func rmPos(pos []int) Response {
 	mu.Lock()
-	if pos < 0 || pos >= len(lsIndex) {
-		cancelled := takePending(-1, "")
-		mu.Unlock()
-		e, h := errHint("rm.no_index", "n", pos)
-		return Response{Error: e, Hint: h, Cancelled: cancelled}
+	var commits []string
+	var targets []Deploy
+	for _, n := range pos {
+		if n < 0 || n >= len(lsIndex) {
+			cancelled := takePending(nil, nil)
+			mu.Unlock()
+			e, h := errHint("rm.no_index", "n", n)
+			return Response{Error: e, Hint: h, Cancelled: cancelled}
+		}
+		d := deploys[lsIndex[n]]
+		if d == nil {
+			cancelled := takePending(nil, nil)
+			mu.Unlock()
+			e, h := errHint("rm.index_gone", "n", n)
+			return Response{Error: e, Hint: h, Cancelled: cancelled}
+		}
+		if !slices.Contains(commits, d.Commit) {
+			commits = append(commits, d.Commit)
+			targets = append(targets, *d)
+		}
 	}
-	commit := lsIndex[pos]
-	d := deploys[commit]
-	if d == nil {
-		cancelled := takePending(-1, "")
-		mu.Unlock()
-		e, h := errHint("rm.index_gone", "n", pos)
-		return Response{Error: e, Hint: h, Cancelled: cancelled}
-	}
-	c := *d
-	confirmed := pending.commit == commit && pending.pos == pos && time.Since(pending.at) < confirmWindow
-	cancelled := takePending(pos, commit)
+	confirmed := slices.Equal(pending.pos, pos) && slices.Equal(pending.commits, commits) && time.Since(pending.at) < confirmWindow
+	cancelled := takePending(pos, commits)
 	if !confirmed {
-		pending.pos, pending.commit, pending.at = pos, commit, time.Now()
+		pending.pos, pending.commits, pending.at = pos, commits, time.Now()
 	}
 	mu.Unlock()
 	if !confirmed {
-		e, h := errHint("rm.confirm_index", "target", rmTarget(c), "n", pos)
+		names := make([]string, len(targets))
+		for i, d := range targets {
+			names[i] = rmTarget(d)
+		}
+		e, h := errHint("rm.confirm_index", "target", strings.Join(names, ", "), "n", joinInts(pos))
 		return Response{Error: e, Hint: h, Cancelled: cancelled}
 	}
-	resp := rmChecked(commit)
-	if resp.OK {
-		resp.Deploys = []Deploy{c}
+	var removed []Deploy
+	for i, d := range targets {
+		if resp := rmChecked(commits[i]); !resp.OK {
+			resp.Deploys = removed
+			return resp
+		}
+		removed = append(removed, d)
 	}
-	return resp
+	return Response{OK: true, Deploys: removed}
 }
 
 func checkCommit(commit string) *Response {

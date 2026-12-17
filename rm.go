@@ -92,10 +92,14 @@ func rmCmd(args []string) {
 		say("rm.usage")
 		exit(2)
 	}
-	if len(args) == 1 && isPos(args[0]) {
-		pos, _ := strconv.Atoi(args[0])
-		resp := request(Request{Cmd: "rmpos", Pos: pos})
-		sayOut("rm.removed", "target", rmTarget(resp.Deploys[0]))
+	if allPos(args) {
+		pos := make([]int, len(args))
+		for i, a := range args {
+			pos[i], _ = strconv.Atoi(a)
+		}
+		for _, d := range request(Request{Cmd: "rmpos", Pos: pos}).Deploys {
+			sayOut("rm.removed", "target", rmTarget(d))
+		}
 		return
 	}
 	deploys := request(Request{Cmd: "ls"}).Deploys
@@ -121,8 +125,8 @@ func rmCmd(args []string) {
 	}
 }
 
-// confirmPositions translates ls indexes into explicit names and asks the
-// user to run the explicit command instead.
+// confirmPositions translates ls indexes mixed with names into explicit
+// names and asks the user to run the explicit command instead.
 func confirmPositions(args []string, deploys []Deploy) {
 	var names []string
 	for _, arg := range args {

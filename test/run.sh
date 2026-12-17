@@ -414,24 +414,25 @@ y=$(index_of "${main[1]}")
 z=$(index_of "$feat")
 before=$(count)
 run "$D" rm "$x" "$y"
-check "several indexes ask with their names" 'code 1 && is rm.confirm names="$T:main:${main[0]}, $T:main:${main[1]}" args="$T:main:${main[0]} $T:main:${main[1]}"'
+check "several indexes ask with their names" 'code 1 && is rm.confirm_index target="$T:main:${main[0]}, $T:main:${main[1]}" n="$x $y"'
 check "several indexes remove nothing" '[[ $(count) == $before ]]'
 x=$(index_of "${main[0]}")
+y=$(index_of "${main[1]}")
 z=$(index_of "$feat")
+run "$D" rm "$x" "$y"
+run "$D" rm "$y" "$x"
+check "another order cancels" 'code 1 && says rm.confirm_index target="$T:main:${main[1]}, $T:main:${main[0]}" n="$y $x" && ends rm.cancelled cmd="dgett rm $x $y"'
+run "$D" rm "$x" "$x"
+check "the same index twice asks once" 'code 1 && says rm.confirm_index target=$T:main:${main[0]} n="$x $x"'
+run "$D" rm "$x" 999
+check "several indexes, one out of range" 'code 1 && raw "$(tm rm.no_index n=999)" && ends rm.cancelled cmd="dgett rm $x $x"'
 run "$D" rm "$x" "$T:feat"
 check "index mixed with a name" 'code 1 && is rm.confirm names="$T:main:${main[0]}, $T:feat" args="$T:main:${main[0]} $T:feat"'
 run "$D" rm "$x" zzzzzzz
 check "index mixed with a bad name" 'code 1 && is rm.no_match.none arg=zzzzzzz'
-run "$D" rm "$x" 999
-check "several indexes, one out of range" 'code 1 && is rm.no_index n=999'
-run "$D" rm "$x" "$x"
-check "the same index twice still asks" 'code 1 && is rm.confirm names="$T:main:${main[0]}, $T:main:${main[0]}" args="$T:main:${main[0]} $T:main:${main[0]}"'
-x=$(index_of "${main[0]}")
-y=$(index_of "${main[1]}")
-run "$D" rm "$x" "$y"
-suggested=$(printf '%s' "$P" | tail -n1)
-run bash -c "cd '$work' && ${suggested/dgett/$D}"
-check "the suggested command removes them" 'code 0 && [[ $(grep -c "^removed" <<<"$P") == 2 ]]'
+run "$D" rm "$x" "$z"
+run "$D" rm "$x" "$z"
+check "rm N N twice removes" 'code 0 && says rm.removed target=$T:main:${main[0]} && says rm.removed target=$T:feat && [[ $(count) == $((before - 2)) ]]'
 run "$D" rm "$T:feat"
 check "rm N N section leaves nothing" '[[ $(count) == 0 ]]'
 

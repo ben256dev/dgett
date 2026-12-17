@@ -1,6 +1,7 @@
 package main
 
 import (
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -86,7 +87,7 @@ func withDeploys(t *testing.T, ds ...*Deploy) {
 	oldDeploys, oldIndex, oldPending := deploys, lsIndex, pending
 	deploys = map[string]*Deploy{}
 	lsIndex = nil
-	pending.commit = ""
+	pending.commits = nil
 	for _, d := range ds {
 		if d.done == nil {
 			d.done = make(chan struct{})
@@ -170,30 +171,30 @@ func TestListNullRunning(t *testing.T) {
 
 func TestTakePending(t *testing.T) {
 	withDeploys(t)
-	pending.pos, pending.commit, pending.at = 2, "c2", time.Now()
-	if got := takePending(2, "c2"); got != "" {
+	pending.pos, pending.commits, pending.at = []int{2}, []string{"c2"}, time.Now()
+	if got := takePending([]int{2}, []string{"c2"}); got != "" {
 		t.Errorf("confirming the pending command reported %q", got)
 	}
-	if pending.commit != "" {
+	if pending.commits != nil {
 		t.Error("takePending left the confirmation pending")
 	}
 
-	pending.pos, pending.commit, pending.at = 2, "c2", time.Now()
-	if got := takePending(3, "c3"); got != "dgett rm 2" {
+	pending.pos, pending.commits, pending.at = []int{2}, []string{"c2"}, time.Now()
+	if got := takePending([]int{3}, []string{"c3"}); got != "dgett rm 2" {
 		t.Errorf("other index: got %q, want %q", got, "dgett rm 2")
 	}
 
-	pending.pos, pending.commit, pending.at = 2, "c2", time.Now()
-	if got := takePending(2, "other"); got != "dgett rm 2" {
+	pending.pos, pending.commits, pending.at = []int{2}, []string{"c2"}, time.Now()
+	if got := takePending([]int{2}, []string{"other"}); got != "dgett rm 2" {
 		t.Errorf("same index, different deploy: got %q", got)
 	}
 
-	pending.pos, pending.commit, pending.at = 2, "c2", time.Now().Add(-2*confirmWindow)
-	if got := takePending(-1, ""); got != "" {
+	pending.pos, pending.commits, pending.at = []int{2}, []string{"c2"}, time.Now().Add(-2*confirmWindow)
+	if got := takePending(nil, nil); got != "" {
 		t.Errorf("expired confirmation reported %q", got)
 	}
 
-	if got := takePending(-1, ""); got != "" {
+	if got := takePending(nil, nil); got != "" {
 		t.Errorf("nothing pending reported %q", got)
 	}
 }
@@ -215,7 +216,7 @@ func checkReply(t *testing.T, resp Response, key string, kv ...any) {
 func TestRmPosAsks(t *testing.T) {
 	withDeploys(t, fakeNull("foo", "main", "aaaaaaa", time.Now()))
 	list(true)
-	resp := rmPos(0)
+	resp := rmPos([]int{0})
 	if resp.OK {
 		t.Fatal("first rm N removed without asking")
 	}
@@ -223,7 +224,7 @@ func TestRmPosAsks(t *testing.T) {
 	if resp.Cancelled != "" {
 		t.Errorf("nothing was pending but cancelled %q", resp.Cancelled)
 	}
-	if pending.pos != 0 || pending.commit != fakeCommit("aaaaaaa") {
+	if !slices.Equal(pending.pos, []int{0}) || !slices.Equal(pending.commits, []string{fakeCommit("aaaaaaa")}) {
 		t.Error("ask did not record a pending confirmation")
 	}
 }
@@ -232,28 +233,28 @@ func TestRmPosOtherIndexCancels(t *testing.T) {
 	t0 := time.Now()
 	withDeploys(t, fakeNull("foo", "main", "aaaaaaa", t0), fakeNull("foo", "main", "bbbbbbb", t0.Add(time.Second)))
 	list(true)
-	rmPos(0)
-	resp := rmPos(1)
+	rmPos([]int{0})
+	resp := rmPos([]int{1})
 	if resp.OK {
 		t.Fatal("rm 1 after rm 0 removed without asking")
 	}
 	if resp.Cancelled != "dgett rm 0" {
 		t.Errorf("cancelled = %q, want %q", resp.Cancelled, "dgett rm 0")
 	}
-	if pending.pos != 1 {
-		t.Errorf("pending is #%d, want #1", pending.pos)
+	if !slices.Equal(pending.pos, []int{1}) {
+		t.Errorf("pending is %v, want [1]", pending.pos)
 	}
 }
 
 func TestRmPosOutOfRange(t *testing.T) {
 	withDeploys(t, fakeNull("foo", "main", "aaaaaaa", time.Now()))
 	list(true)
-	rmPos(0)
+	rmPos([]int{0})
 	for _, pos := range []int{1, 99, -1} {
-		pending.pos, pending.commit, pending.at = 0, fakeCommit("aaaaaaa"), time.Now()
-		resp := rmPos(pos)
+		pending.pos, pending.commits, pending.at = []int{0}, []string{fakeCommit("aaaaaaa")}, time.Now()
+		resp := rmPos([]int{pos})
 		checkReply(t, resp, "rm.no_index", "n", pos)
-		if resp.Cancelled != "dgett rm 0" || pending.commit != "" {
+		if resp.Cancelled != "dgett rm 0" || pending.commits != nil {
 			t.Errorf("rmPos(%d) did not cancel the pending rm 0", pos)
 		}
 	}
@@ -264,35 +265,48 @@ func TestRmPosRemovedSinceLs(t *testing.T) {
 	withDeploys(t, d)
 	list(true)
 	delete(deploys, d.Commit)
-	resp := rmPos(0)
+	resp := rmPos([]int{0})
 	checkReply(t, resp, "rm.index_gone", "n", 0)
 }
 
 func TestRmPosNoLs(t *testing.T) {
 	withDeploys(t, fakeNull("foo", "main", "aaaaaaa", time.Now()))
-	checkReply(t, rmPos(0), "rm.no_index", "n", 0)
+	checkReply(t, rmPos([]int{0}), "rm.no_index", "n", 0)
 }
 
 func TestRmPosExpired(t *testing.T) {
 	withDeploys(t, fakeNull("foo", "main", "aaaaaaa", time.Now()))
 	list(true)
-	rmPos(0)
+	rmPos([]int{0})
 	pending.at = time.Now().Add(-2 * confirmWindow)
-	checkReply(t, rmPos(0), "rm.confirm_index", "target", "foo:main:aaaaaaa", "n", 0)
+	checkReply(t, rmPos([]int{0}), "rm.confirm_index", "target", "foo:main:aaaaaaa", "n", 0)
 }
 
 func TestLsResetsPending(t *testing.T) {
 	withDeploys(t, fakeNull("foo", "main", "aaaaaaa", time.Now()))
 	list(true)
-	rmPos(0)
+	rmPos([]int{0})
 	list(true)
-	if pending.commit != "" {
+	if pending.commits != nil {
 		t.Error("ls kept the pending confirmation")
 	}
 	list(false)
-	rmPos(0)
+	rmPos([]int{0})
 	list(false)
-	if pending.commit == "" {
+	if pending.commits == nil {
 		t.Error("an internal list without renumbering cleared the confirmation")
 	}
+}
+
+func TestRmPosSeveral(t *testing.T) {
+	t0 := time.Now()
+	withDeploys(t, fakeNull("foo", "main", "aaaaaaa", t0), fakeNull("foo", "main", "bbbbbbb", t0.Add(time.Second)))
+	list(true)
+	resp := rmPos([]int{0, 1})
+	checkReply(t, resp, "rm.confirm_index", "target", "foo:main:aaaaaaa, foo:main:bbbbbbb", "n", "0 1")
+	resp = rmPos([]int{1, 0})
+	if resp.Cancelled != "dgett rm 0 1" {
+		t.Errorf("other order: cancelled = %q, want %q", resp.Cancelled, "dgett rm 0 1")
+	}
+	checkReply(t, rmPos([]int{0, 0}), "rm.confirm_index", "target", "foo:main:aaaaaaa", "n", "0 0")
 }
