@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"slices"
 	"strings"
 	"testing"
@@ -309,4 +310,13 @@ func TestRmPosSeveral(t *testing.T) {
 		t.Errorf("other order: cancelled = %q, want %q", resp.Cancelled, "dgett rm 0 1")
 	}
 	checkReply(t, rmPos([]int{0, 0}), "rm.confirm_index", "target", "foo:main:aaaaaaa", "n", "0 0")
+}
+
+// Saved deployments from before rm N N have "pos" as a number.
+func TestSavedDeploymentOldPos(t *testing.T) {
+	var records map[string]savedDeployment
+	data := `{"app.caddy":{"id":"abc","req":{"cmd":"deploy","pos":0}}}`
+	if err := json.Unmarshal([]byte(data), &records); err != nil {
+		t.Fatal(err)
+	}
 }

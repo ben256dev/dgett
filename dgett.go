@@ -111,7 +111,7 @@ type Request struct {
 	Domain string `json:"domain,omitempty"`
 	Env    string `json:"env,omitempty"`
 	Index  bool   `json:"index,omitempty"`
-	Pos    []int  `json:"pos,omitempty"`
+	Pos    []int  `json:"positions,omitempty"`
 	// Args, Dir and Environ are the command a "run" request starts.
 	Args    []string `json:"args,omitempty"`
 	Dir     string   `json:"dir,omitempty"`
@@ -911,7 +911,7 @@ func rmChecked(commit string) Response {
 	mu.Lock()
 	d := deploys[commit]
 	mu.Unlock()
-	if d == nil || (d.w == nil && !d.Null && !d.Proc) {
+	if d == nil {
 		if resp := checkCommit(commit); resp != nil {
 			return *resp
 		}

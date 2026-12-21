@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bufio"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -383,8 +385,21 @@ func (rs remoteSet) unreachable(d remoteDef) {
 // with the remote's status when it fails.
 func (rs remoteSet) ssh(d remoteDef, stdin io.Reader, command string) {
 	cmd := exec.Command("ssh", d.target, command)
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, os.Stdout, os.Stderr
-	if err := cmd.Run(); err != nil {
+	cmd.Stdin, cmd.Stdout = stdin, os.Stdout
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		log.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		exit(1)
+	}
+	// Commands the remote suggests must run there too.
+	lines := bufio.NewScanner(stderr)
+	for lines.Scan() {
+		fmt.Fprintln(os.Stderr, viaRemote(lines.Text(), d.name))
+	}
+	if err := cmd.Wait(); err != nil {
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) {
 			if exitErr.ExitCode() == 255 {
@@ -395,4 +410,9 @@ func (rs remoteSet) ssh(d remoteDef, stdin io.Reader, command string) {
 		fmt.Fprintln(os.Stderr, err)
 		exit(1)
 	}
+}
+
+// viaRemote rewrites the dgett commands in s to run on remote.
+func viaRemote(s, remote string) string {
+	return strings.ReplaceAll(s, "dgett ", "dgett "+remote+" ")
 }

@@ -112,3 +112,16 @@ func TestTableWith(t *testing.T) {
 		t.Errorf("got %s", got)
 	}
 }
+
+func TestViaRemote(t *testing.T) {
+	for in, want := range map[string]string{
+		"dgett rm 4":                  "dgett 256 rm 4",
+		"echo ntfy | dgett ls":        "echo ntfy | dgett 256 ls",
+		"/etc/dgett/env/app.env":      "/etc/dgett/env/app.env",
+		"are you sure you want to go": "are you sure you want to go",
+	} {
+		if got := viaRemote(in, "256"); got != want {
+			t.Errorf("viaRemote(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

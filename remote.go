@@ -40,7 +40,7 @@ func printDeploy(r io.Reader, remote string) {
 		fmt.Fprintln(os.Stderr, resp.Error)
 		if resp.Hint != "" {
 			if remote != "" {
-				resp.Hint = strings.ReplaceAll(resp.Hint, "dgett ", "dgett "+remote+" ")
+				resp.Hint = viaRemote(resp.Hint, remote)
 			}
 			fmt.Fprint(os.Stderr, resp.Hint)
 		}
