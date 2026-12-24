@@ -124,6 +124,18 @@ func TestOptionTargets(t *testing.T) {
 			t.Errorf("%q names %d, want %d", target, got, n)
 		}
 	}
+	far := []Deploy{
+		{App: "dog-example", Branch: "main", Commit: strings.Repeat("e", 40), Hosts: []string{"dog.example.com"}, Options: o},
+		{App: "dog-example", Branch: "dev", Commit: strings.Repeat("f", 40), Hosts: []string{"dev.dog.example.com"}, Options: o},
+	}
+	for target, n := range map[string]int{"dog": 1, "dog.example.com": 1, "do": 0, "dog-example": 2, "dog-example:dev": 1} {
+		if got := len(optDeploys(target, far)); got != n {
+			t.Errorf("%q names %d by host, want %d", target, got, n)
+		}
+	}
+	if got := optDeploys("dog", append(far, ds...)); len(got) != 3 || got[0].App != "dog" {
+		t.Error("a host was taken before an app of that name")
+	}
 	uses, _ := optList(optDeploys("dog", ds))
 	if got := strings.Join(uses, ", "); got != "dog:main launcher <os>, dog:dev:bbbbbbb launcher <os>, dog:dev:ccccccc launcher <os>" {
 		t.Errorf("list: %s", got)

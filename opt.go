@@ -201,11 +201,20 @@ func optOut() io.Writer {
 func optTarget(d Deploy) string { return d.localName() + ":" + d.Branch }
 
 // optDeploys returns the deployments with options that target names: an app,
-// app:branch or app:branch:commit. An empty target names all.
+// app:branch or app:branch:commit. An empty target names all. When it names
+// no app it may be a host or how one begins, as "dog" for dog.example.com.
 func optDeploys(target string, deploys []Deploy) []Deploy {
 	var out []Deploy
 	for _, d := range deploys {
 		if len(d.Options) > 0 && (target == "" || target == d.localName() || target == optTarget(d) || target == rmTarget(d)) {
+			out = append(out, d)
+		}
+	}
+	if len(out) > 0 || target == "" {
+		return out
+	}
+	for _, d := range deploys {
+		if len(d.Options) > 0 && slices.ContainsFunc(d.Hosts, func(h string) bool { return strings.HasPrefix(h+".", target+".") }) {
 			out = append(out, d)
 		}
 	}

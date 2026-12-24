@@ -97,6 +97,7 @@ dgett 256 opt myapp backup > dump.sql  # run one on a remote, over ssh
 with the same variables as the app, so it can use `$DGETT_DATA` or ask the app through `$DGETT_SOCKET`. Its output, errors
 and exit code are passed on as they are; it gets no input. Whoever may use dgett may run them, there is no other check.
 With more than one deployment of an app, name the branch: `dgett opt myapp:dev backup`.
+The start of its host works too: `dgett opt dog` finds `dog.example.com`, whose app name is `dog-example`.
 
 ## Submodules
 
