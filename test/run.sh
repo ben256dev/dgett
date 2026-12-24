@@ -432,8 +432,8 @@ run "$D" rm "$x" zzzzzzz
 check "index mixed with a bad name" 'code 1 && is rm.no_match.none arg=zzzzzzz'
 run "$D" rm "$x" "$z"
 run "$D" rm "$x" "$z"
-check "rm N N twice removes" 'code 0 && says rm.removed target=$T:main:${main[0]} && says rm.removed target=$T:feat && [[ $(count) == $((before - 2)) ]]'
-run "$D" rm "$T:feat"
+check "rm N N twice removes" 'code 0 && says rm.removed target=$T:main:${main[0]} && says rm.removed target=$T:feat:$feat && [[ $(count) == $((before - 2)) ]]'
+run "$D" rm "$T:main"
 check "rm N N section leaves nothing" '[[ $(count) == 0 ]]'
 
 section "background commands"

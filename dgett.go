@@ -1123,7 +1123,7 @@ func main() {
 	defer printCancelled()
 	cmd := parsecommand()
 	// Plumbing resets it itself, since ux-variable and ux-message must not.
-	if cmd != "" && cmd != "--daemon" && cmd != "--stdio" && !(cmd == "rm" && len(os.Args) == 3 && isPos(os.Args[2])) {
+	if cmd != "" && cmd != "--daemon" && cmd != "--stdio" && !(cmd == "rm" && allPos(os.Args[2:])) {
 		resetConfirm()
 	}
 	switch cmd {
