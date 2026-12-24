@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -18,12 +19,29 @@ func lsCmd() {
 	if err != nil || host == "" {
 		host = "dgett"
 	}
-	rows := lsRows(resp.Deploys, time.Now())
+	headers, rows := lsOptions(resp.Deploys, lsHeaders, lsRows(resp.Deploys, time.Now()))
 	for _, row := range rows {
 		linkHosts(&row[len(row)-1])
 	}
-	fmt.Print(renderTable(host, lsHeaders, rows))
+	fmt.Print(renderTable(host, headers, rows))
 	sayOut("ls.footer", "caddyfile", caddyfile, "caddy_dir", caddyDir)
+}
+
+// lsOptions adds a column with the options of each app, before the hosts,
+// when any app has some.
+func lsOptions(deploys []Deploy, headers []string, rows [][]cell) ([]string, [][]cell) {
+	if len(optDeploys("", deploys)) == 0 {
+		return headers, rows
+	}
+	at := len(headers) - 1
+	for i, d := range deploys {
+		opt := cell{"-", style("ls.none")}
+		if len(d.Options) > 0 {
+			opt = cell{strings.Join(optionNames(d.Options), " "), style("ls.opt")}
+		}
+		rows[i] = slices.Insert(rows[i], at, opt)
+	}
+	return slices.Insert(slices.Clone(headers), at, "opt"), rows
 }
 
 // uptime formats a duration like pm2: 45s, 12m, 3h, 6d.

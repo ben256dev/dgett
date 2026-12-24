@@ -30,6 +30,7 @@ type gen struct {
 	pid  int
 	done chan struct{}
 	sock string
+	env  []string
 }
 
 type watcher struct {
@@ -256,7 +257,7 @@ func (w *watcher) launch(id, envFile string) (*gen, int64, error) {
 		logf.Close()
 		return nil, 0, err
 	}
-	g := &gen{pid: run.Process.Pid, done: make(chan struct{}), sock: sock}
+	g := &gen{pid: run.Process.Pid, done: make(chan struct{}), sock: sock, env: run.Env}
 	go func() {
 		run.Wait()
 		logf.Close()
@@ -403,6 +404,8 @@ func watchDeploy(req Request, cfg Config, uid int) Response {
 		Path:    req.Path,
 		Socket:  g.sock,
 		EnvFile: envFile,
+		Options: cfg.Options,
+		rt:      runtime{w.path, g.env, w.cred},
 		done:    g.done,
 		w:       w,
 	}
@@ -567,6 +570,7 @@ func (w *watcher) swap(d *Deploy) bool {
 	mu.Lock()
 	old := &gen{pid: d.PID, done: d.done, sock: d.Socket}
 	d.PID, d.done, d.Socket, d.Started = g.pid, g.done, g.sock, time.Now()
+	d.rt.env = g.env
 	w.draining = append(w.draining, old)
 	mu.Unlock()
 	opMu.Unlock()

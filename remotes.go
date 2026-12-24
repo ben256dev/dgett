@@ -386,6 +386,9 @@ func (rs remoteSet) unreachable(d remoteDef) {
 func (rs remoteSet) ssh(d remoteDef, stdin io.Reader, command string) {
 	cmd := exec.Command("ssh", d.target, command)
 	cmd.Stdin, cmd.Stdout = stdin, os.Stdout
+	if strings.HasPrefix(command, "dgett 'opt'") {
+		cmd.Stdout = optOut()
+	}
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
 		log.Fatal(err)

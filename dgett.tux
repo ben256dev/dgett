@@ -48,6 +48,7 @@ let ls.idle         = 8     # uptime of an app that isn't running
 let ls.env.ok       = 2
 let ls.env.empty    = 3
 let ls.env.missing  = 1
+let ls.opt          = 14      # the options of an app, for dgett opt
 let ls.host         = bold    # hosts, when the app's own host is among them
 let ls.link         = underline
 
@@ -57,6 +58,9 @@ usage: dgett [COMMAND]...
   dgett ls            list managed processes
   dgett rm            delete a process by ls index, commit or localname:branch[:commit]
   dgett log <N>       print a process's log by ls index, following it while it runs
+  dgett opt [app]     list the options apps offer
+  dgett opt <app> <option> [args]...
+                      run one, its output goes to stdout
   dgett <app>.env     print an env file template for an app
   dgett <cmd>... &    run a command in the background, track it in dgett ls
   dgett --daemon      run daemon
@@ -122,6 +126,12 @@ example .dgett:
 
 [config.run_required]
 .dgett: run is required
+
+[config.bad_option_name]
+.dgett: bad option name "{name}", want lowercase letters, digits and dashes
+
+[config.option_run_required]
+.dgett: options.{name}: run is required
 
 [config.bad_watch]
 .dgett: bad watch pattern "{pattern}"
@@ -288,6 +298,36 @@ missing env keys in {file}: {keys}
 [ls.footer]
 
 <gray>caddy: {caddyfile}  routes: {caddy_dir}/</gray>
+
+[opt.list]
+<cyan>{use}</cyan>  <gray>{about}</gray>
+
+[opt.none]
+no deployed app has options
+
+[opt.none_for]
+<red>{app}</red> is not deployed or has no options
+
+$ dgett opt # list all options
+
+[opt.unknown]
+unknown option <red>{option}</red>
+
+$ dgett opt {use}
+
+[opt.pick_branch]
+specify a branch for <blue>{app}</blue>
+
+$ dgett opt {targets} {args}
+
+[opt.gone]
+option <red>{option}</red> is gone, was the app just redeployed?
+
+[opt.binary]
+<red>binary output</red>, send it to a file with > <file>
+
+[opt.cut_off]
+the output was cut off: {err}
 
 [rm.usage]
 missing deployment identifier

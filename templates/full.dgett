@@ -15,3 +15,9 @@ run = "./app"
 # dependencies:     deployment dependencies
 # build:            ran when first building the app or on rebuilds
 # run:              ran upon start, resume, or restart
+
+# options:          actions for "dgett opt", args are passed as "$1", "$2"...
+# [options.backup]
+# about = "the database as SQL"
+# args = "[table]"
+# run = 'exec ./app backup "$@"'

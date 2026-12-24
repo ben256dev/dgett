@@ -84,9 +84,12 @@ type Deploy struct {
 	Ended  time.Time `json:"ended,omitempty"`
 	// Stderr is set once a Proc writes to stderr.
 	Stderr bool `json:"stderr,omitempty"`
-	done   chan struct{}
-	w      *watcher
-	ln     net.Listener
+	// Options are what the app offers through "dgett opt".
+	Options map[string]Option `json:"options,omitempty"`
+	rt      runtime
+	done    chan struct{}
+	w       *watcher
+	ln      net.Listener
 }
 
 func (d Deploy) localName() string {
@@ -144,6 +147,7 @@ type Config struct {
 	Final        string            `toml:"final"`
 	Watch        []string          `toml:"watch"`
 	Remotes      map[string]string `toml:"remotes"`
+	Options      map[string]Option `toml:"options"`
 }
 
 const configTemplate = `dependencies = ["go"]
@@ -334,6 +338,8 @@ func start(commit, id, branch string, p plan, url string, cfg Config) (*Deploy, 
 		Started: time.Now(),
 		Socket:  sock,
 		EnvFile: env,
+		Options: cfg.Options,
+		rt:      runtime{dir, run.Env, appCred},
 		done:    make(chan struct{}),
 	}
 	go func() {
@@ -682,6 +688,9 @@ func handle(conn net.Conn) {
 
 	case "ls":
 		enc.Encode(list(req.Index))
+
+	case "opt":
+		runOption(conn, req.Commit, req.Args)
 
 	case "run":
 		uid, err := peerUID(conn)
@@ -1035,6 +1044,9 @@ func parseConfig(raw string) (Config, *Response) {
 	if resp := validateRemotes(".dgett", cfg.Remotes); resp != nil {
 		return cfg, resp
 	}
+	if resp := validateOptions(cfg.Options); resp != nil {
+		return cfg, resp
+	}
 	for _, p := range cfg.Watch {
 		if _, err := pathpkg.Match(p, ""); err != nil {
 			return cfg, &Response{Error: msg("config.bad_watch", "pattern", p)}
@@ -1156,6 +1168,9 @@ func main() {
 
 	case "rm":
 		rmCmd(os.Args[2:])
+
+	case "opt":
+		optCmd(os.Args[2:])
 
 	case "log":
 		logCmd(os.Args[2:])
